@@ -7,6 +7,7 @@
 // - Toolbar toggle button, Extras menu entry, Cmd+Option+L toggle & Cmd+Ctrl+1..4 prompt slots
 import type { MountPanel, PanelSettings } from "../core/types.ts";
 import { mountPanel } from "../core/ui/index.ts";
+import { createCanvasTurns } from "./canvas-turns.ts";
 import { createContextCollector } from "./context.ts";
 import { createDrawioPanelHost } from "./host.ts";
 import { createCanvasMutator } from "./mutator.ts";
@@ -18,7 +19,6 @@ interface SavedPanelPrefs extends PanelSettings {
 }
 
 const MIN_W = 320;
-const MAX_W = 860;
 const DEFAULT_W = 420;
 
 const AGENT_ICON_SVG =
@@ -33,7 +33,8 @@ function currentTheme(): "light" | "dark" {
 }
 
 function clampWidth(w: number): number {
-  return Math.min(MAX_W, Math.max(MIN_W, Math.round(w || DEFAULT_W)));
+  const reserve = Math.min(400, Math.max(180, Math.round(window.innerWidth * 0.32)));
+  return Math.min(Math.max(MIN_W, window.innerWidth - reserve), Math.max(MIN_W, Math.round(w || DEFAULT_W)));
 }
 
 function mountAgentSidebar(ui: any): void {
@@ -41,6 +42,7 @@ function mountAgentSidebar(ui: any): void {
 
   let isOpen = false;
   let width = DEFAULT_W;
+  let preferred = DEFAULT_W;
 
   // 1. Right-docked host container (fixed outside .geEditor CSS Grid flow)
   const host = document.createElement("div");
@@ -128,6 +130,9 @@ function mountAgentSidebar(ui: any): void {
 
   // 2. Idempotent layout sync: shrink .geEditor container width via CSS Grid
   const syncEditorLayout = () => {
+    width = clampWidth(preferred);
+    handle.setAttribute("aria-valuenow", String(width));
+    handle.setAttribute("aria-valuemax", String(clampWidth(Infinity)));
     const container = ui.container as HTMLElement | undefined;
     if (container) {
       container.style.width = isOpen ? `calc(100% - ${width}px)` : "100%";
@@ -152,25 +157,45 @@ function mountAgentSidebar(ui: any): void {
     };
   }
 
-  // 3. Drag resize handler
+  // Coalesce pointer events. Keep the user's preferred width through window resizes.
+  let frame = 0;
+  function resizeSoon() {
+    if (frame) return;
+    frame = requestAnimationFrame(() => { frame = 0; syncEditorLayout(); });
+  }
+  const saveWidth = () => { void window.drawioAgent?.rpc("settings", "set", { sidebarWidth: preferred }).catch(() => {}); };
+  window.addEventListener("resize", resizeSoon);
+  handle.setAttribute("role", "separator");
+  handle.setAttribute("aria-label", "调整 AI 侧栏宽度");
+  handle.setAttribute("aria-orientation", "vertical");
+  handle.setAttribute("aria-valuemin", String(MIN_W));
+  handle.tabIndex = 0;
+  handle.style.touchAction = "none";
+  handle.addEventListener("dblclick", () => { preferred = DEFAULT_W; resizeSoon(); saveWidth(); });
+  handle.addEventListener("keydown", e => {
+    if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+    e.preventDefault(); e.stopPropagation();
+    preferred = clampWidth(width + (e.key === "ArrowLeft" ? 20 : -20));
+    resizeSoon(); saveWidth();
+  });
   handle.addEventListener("pointerdown", (e: PointerEvent) => {
+    if (!e.isPrimary || e.button !== 0) return;
     e.preventDefault();
     handle.setPointerCapture(e.pointerId);
-    const startX = e.screenX;
-    const startW = width;
-
-    const onMove = (m: PointerEvent) => {
-      width = clampWidth(startW + (startX - m.screenX));
-      syncEditorLayout();
+    const startX = e.clientX, startW = width;
+    const move = (m: PointerEvent) => {
+      if (m.pointerId !== e.pointerId) return;
+      preferred = clampWidth(startW + startX - m.clientX);
+      resizeSoon();
     };
-    const onUp = () => {
-      handle.removeEventListener("pointermove", onMove);
-      handle.removeEventListener("pointerup", onUp);
-      void window.drawioAgent?.rpc("settings", "set", { sidebarWidth: width }).catch(() => {});
+    const finish = (m: PointerEvent) => {
+      if (m.pointerId !== e.pointerId) return;
+      handle.removeEventListener("pointermove", move);
+      for (const type of ["pointerup", "pointercancel", "lostpointercapture"] as const) handle.removeEventListener(type, finish);
+      saveWidth();
     };
-
-    handle.addEventListener("pointermove", onMove);
-    handle.addEventListener("pointerup", onUp);
+    handle.addEventListener("pointermove", move);
+    for (const type of ["pointerup", "pointercancel", "lostpointercapture"] as const) handle.addEventListener(type, finish);
   });
 
   // 4. Native 4-line draw.io keyHandler isolation + clipboard/key bubbling guard
@@ -209,6 +234,7 @@ function mountAgentSidebar(ui: any): void {
   // 5. Canvas context, mutator & live tool executor
   const context = createContextCollector(ui);
   const mutator = createCanvasMutator(ui);
+  const turns = createCanvasTurns(ui, context, mutator);
 
   const syncUndoButton = () => {
     const can = mutator.canUndoLast();
@@ -240,7 +266,7 @@ function mountAgentSidebar(ui: any): void {
     ui,
     context,
     mutator,
-    onMutation: showMutationBar,
+    turns, onMutation: showMutationBar,
   });
 
   // 6. Theme change broadcaster
@@ -280,7 +306,7 @@ function mountAgentSidebar(ui: any): void {
       ]);
       const panelHost = createDrawioPanelHost({
         ui,
-        initialSettings: settings,
+        initialSettings: settings, turns,
         aboutInfo,
         context,
         mutator,
@@ -314,7 +340,7 @@ function mountAgentSidebar(ui: any): void {
     syncEditorLayout();
     updateToggleVisual();
     if (isOpen) {
-      void ensurePanel().then((h) => h.focusComposer());
+      void ensurePanel().then((h) => { if (isOpen) h.focusComposer(); });
     }
     if (persist) {
       void window.drawioAgent?.rpc("settings", "set", { sidebarOpen: isOpen }).catch(() => {});
@@ -393,7 +419,7 @@ function mountAgentSidebar(ui: any): void {
     ?.rpc<SavedPanelPrefs>("settings", "get")
     .then((saved) => {
       if (saved && typeof saved.sidebarWidth === "number") {
-        width = clampWidth(saved.sidebarWidth);
+        preferred = saved.sidebarWidth;
       }
       if (saved?.openAtStart || saved?.sidebarOpen) {
         setOpen(true, false);

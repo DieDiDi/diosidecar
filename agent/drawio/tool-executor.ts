@@ -1,28 +1,21 @@
-// Renderer-side executor for live canvas tool calls forwarded from Electron Main (CanvasBridgeHttp).
-import type { CanvasContext } from "./types.ts";
-
-export interface ToolExecutorDeps {
+// SPDX-License-Identifier: AGPL-3.0-or-later
+import type { CanvasTurns } from "./canvas-turns.ts";
+import type { ContextCollector } from "./context.ts";
+import type { createCanvasMutator } from "./mutator.ts";
+interface ToolExecutorDeps {
   ui: any;
-  context: {
-    getContext: () => CanvasContext;
-  };
-  mutator: {
-    updateCells: (updates: any[]) => any;
-    insertXml: (input: any) => any;
-    insertMermaid: (input: any) => Promise<any>;
-    deleteCells: (cellIds: string[], includeEdges?: boolean) => any;
-    selectAndFocus: (cellIds?: string[]) => any;
-  };
-  onMutation?: (summary: string) => void;
+  context: ContextCollector;
+  turns: CanvasTurns;
+  mutator: ReturnType<typeof createCanvasMutator>;
+  onMutation: (summary: string) => void;
+}
+interface ToolRequest {
+  callId: string; token: string; tool: string; deadline?: number; args?: Record<string, unknown>;
 }
 
-export function attachCanvasToolExecutor({ ui, context, mutator, onMutation }: ToolExecutorDeps): () => void {
-  if (!window.drawioAgent) return () => {};
-
-  const graph = ui.editor.graph;
-  const model = graph.getModel();
-
-  function getCellsDetail(cellIds: string[]) {
+export function canvasExecutor({ ui, context, turns, mutator, onMutation }: ToolExecutorDeps) {
+  function getCellsDetail(graph: any, cellIds: string[]) {
+    const model = graph.getModel();
     return cellIds.map((rawId) => {
       const id = String(rawId);
       const cell = model.getCell(id);
@@ -55,79 +48,55 @@ export function attachCanvasToolExecutor({ ui, context, mutator, onMutation }: T
     });
   }
 
-  return window.drawioAgent.on("agent:tool:execute", async (raw) => {
-    const req = (raw ?? {}) as { callId?: string; tool?: string; args?: Record<string, unknown> };
-    if (!req.callId || !req.tool) return;
-
-    try {
-      const args = req.args ?? {};
-      let result: unknown;
-
-      switch (req.tool) {
-        case "get_diagram_rect": {
-          const el = ui.diagramContainer as HTMLElement | undefined;
-          const r = el?.getBoundingClientRect();
-          result = r ? { x: r.left, y: r.top, width: r.width, height: r.height } : {};
-          break;
-        }
-        case "get_diagram_summary": {
-          result = context.getContext();
-          break;
-        }
-        case "get_cells_detail": {
-          const ids = Array.isArray(args.cellIds) ? args.cellIds.map(String) : [];
-          result = getCellsDetail(ids);
-          break;
-        }
-        case "update_cells": {
-          const res = mutator.updateCells(Array.isArray(args.updates) ? args.updates : []);
-          if (res?.ok) onMutation?.(res.summary);
-          result = res;
-          break;
-        }
-        case "insert_xml": {
-          const res = mutator.insertXml({
-            xml: String(args.xml ?? ""),
-            position: args.position as { x: number; y: number } | undefined,
-            replaceCurrentPage: Boolean(args.replaceCurrentPage),
-          });
-          if (res?.ok) onMutation?.(res.summary);
-          result = res;
-          break;
-        }
-        case "insert_mermaid": {
-          const res = await mutator.insertMermaid({
-            code: String(args.code ?? ""),
-            position: args.position as { x: number; y: number } | undefined,
-            replaceCurrentPage: Boolean(args.replaceCurrentPage),
-          });
-          if (res?.ok) onMutation?.(res.summary);
-          result = res;
-          break;
-        }
-        case "delete_cells": {
-          const ids = Array.isArray(args.cellIds) ? args.cellIds.map(String) : [];
-          const res = mutator.deleteCells(ids, args.includeEdges !== false);
-          if (res?.ok) onMutation?.(res.summary);
-          result = res;
-          break;
-        }
-        case "select_and_focus": {
-          const ids = Array.isArray(args.cellIds) ? args.cellIds.map(String) : [];
-          result = mutator.selectAndFocus(ids);
-          break;
-        }
-        default:
-          throw new Error(`Unsupported renderer tool: ${req.tool}`);
+  return async ({ token, tool, args = {}, deadline }: ToolRequest) => {
+    const ticket = turns.request(token, deadline);
+    const ids = Array.isArray(args.cellIds) ? args.cellIds.map(String) : [];
+    switch (tool) {
+      case "get_diagram_rect": {
+        if (!turns.assertPage(ticket)) throw new Error("原页在后台，无法截取当前画面，请用图元详情核对");
+        const r = ui.diagramContainer?.getBoundingClientRect();
+        if (!r?.width || !r.height) throw new Error("画布暂不可见");
+        return { x: r.left, y: r.top, width: r.width, height: r.height, revision: context.revision() };
       }
-
-      await window.drawioAgent!.rpc("tool", "reply", { callId: req.callId, ok: true, result });
-    } catch (err) {
-      await window.drawioAgent!.rpc("tool", "reply", {
-        callId: req.callId,
-        ok: false,
-        error: err instanceof Error ? err.message : String(err),
-      });
+      case "get_diagram_summary": {
+        const info = turns.onGraph(ticket, (graph, active) => active ? context.getContext() : context.summarize(graph, ticket.info));
+        return { ...info, selection: ticket.info.selection };
+      }
+      case "get_cells_detail":
+        return turns.onGraph(ticket, graph => getCellsDetail(graph, ids));
+      case "select_and_focus":
+        if (!turns.original(ticket)) return { ok: false, count: 0, reason: "选区已变化，保留当前视口" };
+        return mutator.selectAndFocus(ids);
+      case "update_cells":
+      case "delete_cells":
+      case "insert_mermaid":
+      case "insert_xml": {
+        // Parse asynchronously, then revalidate everything just before the synchronous transaction.
+        const xml = tool === "insert_mermaid" ? await mutator.parseMermaid({ code: String(args.code ?? "") }) : undefined;
+        const result = turns.commit(token, tool, args, deadline, xml);
+        if (result.ok) onMutation(ticket.info.page.name + " · " + result.summary);
+        return result;
+      }
+      default: throw new Error("Unsupported renderer tool " + tool);
     }
+  };
+}
+
+export function attachCanvasToolExecutor(deps: ToolExecutorDeps) {
+  const run = canvasExecutor(deps);
+  const bridge = window.drawioAgent;
+  if (!bridge) return () => {};
+  const offRevoke = bridge.on("agent:tool:revoke", raw => {
+    const token = (raw as { token?: unknown })?.token;
+    if (typeof token === "string") deps.turns.release(token);
   });
+  const offExecute = bridge.on("agent:tool:execute", async raw => {
+    const req = raw as ToolRequest;
+    if (!req?.callId || !req.tool) return;
+    let response;
+    try { response = { callId: req.callId, ok: true, result: await run(req) }; }
+    catch (e) { response = { callId: req.callId, ok: false, error: e instanceof Error ? e.message : String(e) }; }
+    await bridge.rpc("tool", "reply", response);
+  });
+  return () => { offExecute(); offRevoke(); };
 }

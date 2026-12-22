@@ -23,7 +23,7 @@ export interface ComposerOpts {
   open(target: string | ZoteroRef): void;
   onSend(text: string): void;
   onStop(): void;
-  onAddChip(chip: ContextChip): void;
+  targetForChip(): (chip: ContextChip) => void;
   onRemoveChip(chip: ContextChip): void;
   onTogglePin(chip: ContextChip): void;
   /** Something was dropped on the composer; resolves with how many chips it added. */
@@ -91,7 +91,7 @@ export class Composer {
     this.slash = new SlashMenu(this.el, () => opts.slashItems(), (it) => this.pickSlash(it));
     this.slash.onActive = active;
     this.pickers = new Pickers(this.el, { load: () => opts.loadChoices(), pick: (k, id) => opts.onPick(k, id), switchAgent: (id) => opts.switchAgent(id), hasMessages: () => opts.hasMessages(), checkSetup: () => opts.checkSetup() });
-    this.sendBtn = h("button.send", { type: "button", "aria-label": t("keys.send"), title: t("composer.sendTip", { keys: "Enter" }), onclick: () => this.send() }, icon("send")) as HTMLButtonElement;
+    this.sendBtn = h("button.send", { type: "button", "aria-label": t("keys.send"), title: t("composer.sendTip", { keys: "Enter" }), onclick: () => this.busy && !this.ta.value.trim() ? this.opts.onStop() : this.send() }, icon("send")) as HTMLButtonElement;
 
     this.ring = new ContextRing(this.el, { info: () => opts.contextInfo(), newChat: () => opts.onNewChat(), compact: () => opts.onCompact(), opening: () => { this.pickers.close(); this.pop.close(); } });
     this.longNote = h("div.cnote", { hidden: true, role: "status" },
@@ -134,7 +134,7 @@ export class Composer {
 
   // --- state from the controller
 
-  setBusy(busy: boolean): void { this.busy = busy; this.syncSend(); }
+  setBusy(busy: boolean): void { if (this.busy !== busy) { this.busy = busy; this.syncSend(); } }
   /** A reason sending is impossible right now (no backend, ...); null when fine. */
   setBlocked(reason: string | null): void { this.blocked = reason; this.syncSend(); }
   setChoices(c: Choices): void { this.pickers.set(c); }
@@ -143,6 +143,11 @@ export class Composer {
   setText(t: string): void { this.ta.value = t; this.autosize(); this.syncSend(); if (!t.startsWith("/")) this.slash.close(); }
 
   clearDraft(): void { this.setText(""); }
+  switchDraft(text: string) {
+    this.pop.close(); this.slash.close(); this.pickers.close(); this.ring.close();
+    this.atStart = -1;
+    this.setText(text);
+  }
 
   /** How full the agent's context is: the ring whenever the backend says (hidden when it does not), a new-chat suggestion from FULL_AT. */
   setContextFill(fill: Fill | null): void {
@@ -160,7 +165,7 @@ export class Composer {
   }
 
   private chip(c: ContextChip): HTMLElement {
-    const label = c.kind === "selection" ? t("chip.selection") : c.label;
+    const label = c.label;
     const tip = c.text ? `${label}: ${c.text.slice(0, 400)}` : label;
     const pin = (c.auto || c.pinned) && c.kind !== "selection"
       ? h("button.chip__btn.chip__pin", { type: "button", "aria-pressed": String(c.pinned), "aria-label": c.pinned ? t("chip.unpin", { label }) : t("chip.keep", { label }), title: c.pinned ? t("chip.pinnedTip") : t("chip.pinTip"), onclick: () => this.opts.onTogglePin(c) }, icon("bookmark"))
@@ -252,7 +257,7 @@ export class Composer {
 
   private syncSend(): void {
     const has = this.ta.value.trim().length > 0;
-    const stop = this.busy;
+    const stop = this.busy && !has;
     this.sendBtn.className = stop ? "send send--stop" : "send";
     this.sendBtn.setAttribute("aria-label", stop ? t("composer.stop") : t("keys.send"));
     const key = this.enterToSend ? "Enter" : isMac() ? "⌘Enter" : "Ctrl+Enter";
@@ -263,7 +268,6 @@ export class Composer {
   }
 
   private send(): void {
-    if (this.busy) { this.opts.onStop(); return; }
     const t = this.ta.value.trim();
     if (!t || this.blocked) return;
     this.pop.close();
@@ -309,8 +313,9 @@ export class Composer {
       this.ta.setSelectionRange(this.atStart, this.atStart);
     }
     this.pop.close();
+    const add = this.opts.targetForChip();
     try {
-      this.opts.onAddChip(await this.opts.chipFor(hit));
+      add(await this.opts.chipFor(hit));
     } catch (e) {
       this.chipsEl.hidden = false;
       const err = h("div.cerr", { role: "alert" }, t("composer.addFailed", { title: hit.title, error: errMessage(e) }));

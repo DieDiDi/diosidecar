@@ -6,6 +6,8 @@ import type {
   BackendStatus,
   Catalog,
   ChatEvent,
+  HistoryBatch,
+  HistoryPage,
   ContextChip,
   DoctorCheck,
   ItemHit,
@@ -22,16 +24,15 @@ import type {
   ZoteroRef,
 } from "../core/types.ts";
 import { repeatLine } from "../core/ui/economy.ts";
-import type { CanvasContext } from "./types.ts";
+import type { CanvasTurns } from "./canvas-turns.ts";
+import { getFileInfo, type ContextCollector } from "./context.ts";
 
 export interface DrawioHostDeps {
   ui: any;
   initialSettings: PanelSettings;
   aboutInfo: { version: string; workspace: string };
-  context: {
-    getContext: () => CanvasContext;
-    onChange: (cb: () => void) => () => void;
-  };
+  turns: CanvasTurns;
+  context: ContextCollector;
   mutator: {
     selectAndFocus: (cellIds?: string[]) => { ok: boolean; count: number };
   };
@@ -40,6 +41,8 @@ export interface DrawioHostDeps {
 }
 
 interface MainStartResponse {
+  route: string;
+  supportsSteering?: boolean;
   sessionId: string;
   backend: BackendId;
   account?: string;
@@ -116,7 +119,8 @@ export function createDrawioPanelHost(deps: DrawioHostDeps): PanelHost {
       });
 
       const listeners = new Set<(ev: ChatEvent) => void>();
-      sessionEventListeners.set(meta.sessionId, listeners);
+      sessionEventListeners.set(meta.route, listeners);
+      const call = <T = unknown>(method: string, ...args: unknown[]) => rpc<T>("session", method, meta.route, ...args);
 
       let models = meta.models ?? [];
       let currentModel = meta.currentModel;
@@ -150,8 +154,7 @@ export function createDrawioPanelHost(deps: DrawioHostDeps): PanelHost {
         efforts: () => efforts,
         currentEffort: () => currentEffort,
         async setModel(id: string) {
-          const res = await rpc<{ models: ModelOption[]; currentModel?: string; efforts: ModeOption[]; currentEffort?: string }>(
-            "session",
+          const res = await call<{ models: ModelOption[]; currentModel?: string; efforts: ModeOption[]; currentEffort?: string }>(
             "setModel",
             id
           );
@@ -161,33 +164,35 @@ export function createDrawioPanelHost(deps: DrawioHostDeps): PanelHost {
           currentEffort = res.currentEffort;
         },
         async setEffort(id: string) {
-          const res = await rpc<{ currentEffort?: string }>("session", "setEffort", id);
+          const res = await call<{ currentEffort?: string }>("setEffort", id);
           currentEffort = res.currentEffort;
         },
         async setMode(id: string) {
-          const res = await rpc<{ currentMode?: string }>("session", "setMode", id);
+          const res = await call<{ currentMode?: string }>("setMode", id);
           currentMode = res.currentMode;
         },
         on(listener: (ev: ChatEvent) => void) {
           listeners.add(listener);
           return () => listeners.delete(listener);
         },
+        supportsSteering: !!meta.supportsSteering,
+        steer: (input) => call<boolean>("steer", input),
         async prompt(input: PromptInput) {
-          await rpc("session", "prompt", input);
+          await call("prompt", input);
         },
         async cancel() {
-          await rpc("session", "cancel");
+          await call("cancel");
         },
         async compact() {
-          await rpc("session", "compact");
+          await call("compact");
         },
         respondPermission(id: string, optionId: string | null) {
-          void rpc("session", "respondPermission", id, optionId);
+          void call("respondPermission", id, optionId);
         },
         async close() {
-          sessionEventListeners.delete(meta.sessionId);
+          sessionEventListeners.delete(meta.route);
           listeners.clear();
-          await rpc("session", "close");
+          await call("close");
         },
       };
 
@@ -220,14 +225,15 @@ export function createDrawioPanelHost(deps: DrawioHostDeps): PanelHost {
     if (!s.followFocus) return [];
     const ctx = context.getContext();
     const fileKey = ctx.file.path || ctx.file.title;
+    const canvasKey = context.pageKey();
     const chips: ContextChip[] = [
       {
-        id: `page:${ctx.page.id}`,
+        id: `page:${canvasKey}`,
         kind: "reader",
         label: `${ctx.file.title} · ${ctx.page.name} (${ctx.page.stats.vertexCount} 节点)`,
         auto: true,
         pinned: false,
-        ref: { libraryID: 1, itemKey: fileKey, pageLabel: ctx.page.name },
+        ref: { libraryID: 1, canvasKey, itemKey: fileKey, pageLabel: ctx.page.name },
         text: JSON.stringify({ file: ctx.file, page: ctx.page, summary: ctx.summary }),
       },
     ];
@@ -239,12 +245,12 @@ export function createDrawioPanelHost(deps: DrawioHostDeps): PanelHost {
         .map((c) => c.label || `#${c.id}`)
         .join(", ");
       chips.push({
-        id: `sel:${selIds.join(",")}`,
+        id: `sel:${canvasKey}:${JSON.stringify(selIds)}`,
         kind: "selection",
         label: `已选 ${ctx.selection.count} 项${preview ? ` (${preview})` : ""}`,
         auto: true,
         pinned: false,
-        ref: { libraryID: 1, itemKey: fileKey, annotationKey: selIds.join(",") },
+        ref: { libraryID: 1, canvasKey, itemKey: fileKey, annotationKey: selIds.join(",") },
         text: JSON.stringify(ctx.selection),
       });
     }
@@ -285,6 +291,8 @@ export function createDrawioPanelHost(deps: DrawioHostDeps): PanelHost {
   }
 
   const host: PanelHost = {
+    captureTurn: () => deps.turns.capture(),
+    releaseTurn: token => deps.turns.release(token),
     runtime,
     skills,
     currentContext,
@@ -292,23 +300,20 @@ export function createDrawioPanelHost(deps: DrawioHostDeps): PanelHost {
 
     // Lightweight @ mention search over cells on the active canvas
     async search(query: string): Promise<ItemHit[]> {
-      const ctx = context.getContext();
-      const q = query.trim().toLowerCase();
-      return ctx.summary.cells
-        .filter((c) => !q || c.label.toLowerCase().includes(q) || c.id.toLowerCase().includes(q))
-        .slice(0, 12)
+      const canvasKey = context.pageKey();
+      return context.search(query)
         .map((c) => ({
           kind: "item" as const,
           title: c.label || `Cell #${c.id}`,
           subtitle: `${c.kind} · id=${c.id}`,
-          ref: { libraryID: 1, itemKey: c.id },
+          ref: { libraryID: 1, canvasKey, itemKey: c.id },
         }));
     },
 
     async chipFor(hit: ItemHit): Promise<ContextChip> {
       const id = hit.ref.itemKey || "";
       return {
-        id: `cell:${id}`,
+        id: `cell:${hit.ref.canvasKey}:${id}`,
         kind: "item",
         label: hit.title,
         auto: false,
@@ -324,9 +329,15 @@ export function createDrawioPanelHost(deps: DrawioHostDeps): PanelHost {
 
     async open(target: string | ZoteroRef) {
       if (typeof target === "object" && target) {
+        if (target.canvasKey !== context.pageKey()) {
+          const page = target.canvasKey && context.findPage(target.canvasKey);
+          if (!page) throw new Error("请打开引用所在的原文档再定位。");
+          ui.selectPage(page);
+          if (target.canvasKey !== context.pageKey()) return;
+        }
         const ids = target.annotationKey
           ? target.annotationKey.split(",").filter(Boolean)
-          : target.itemKey
+          : target.itemKey && !target.pageLabel
             ? [target.itemKey]
             : [];
         if (ids.length > 0) {
@@ -357,20 +368,19 @@ export function createDrawioPanelHost(deps: DrawioHostDeps): PanelHost {
     },
 
     sessions: () => rpc<SavedSession[]>("store", "sessions"),
-    loadEvents: (sessionId: string) => rpc<ChatEvent[]>("store", "loadEvents", sessionId),
+    loadPage: (sessionId: string, before?: number) => rpc<HistoryPage>("store", "loadPage", sessionId, before),
 
-    async appendEvent(session: SavedSession, ev: ChatEvent) {
-      const ctx = context.getContext();
-      const filePath = session.filePath || ctx.file.path || ctx.file.title;
-      await rpc("store", "appendEvent", { ...session, filePath }, ev);
+    async appendEvent(session: SavedSession, ev: ChatEvent | HistoryBatch) {
+      const file = session.filePath ? undefined : getFileInfo(ui);
+      const filePath = session.filePath || file?.path || file?.title;
+      return rpc<number>("store", "appendEvent", { ...session, filePath }, ev);
     },
 
     deleteSession: (sessionId: string) => rpc<void>("store", "deleteSession", sessionId),
     renameSession: (sessionId: string, title: string) => rpc<void>("store", "renameSession", sessionId, title),
 
     paperTitle(): string | null {
-      const ctx = context.getContext();
-      return `${ctx.file.title} · ${ctx.page.name}`;
+      return `${getFileInfo(ui).title} · ${ui.currentPage?.getName?.() ?? "Page-1"}`;
     },
 
     clearHistory: () => rpc<void>("store", "clearAll"),

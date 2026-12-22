@@ -1,8 +1,9 @@
 // Electron Main process entry for drawio-agent (Phase 3: full PanelHost backend,
 // ACP multi-backend runtime, Stdio Canvas MCP bridge, Option C approval gate via session.#pending,
 // electron-store PanelSettings, safeStorage macOS Keychain API keys, JSONL session store, capturePage)
-import { mkdir, readFile, readdir, stat, unlink, writeFile } from "node:fs/promises";
-import { homedir, tmpdir } from "node:os";
+import { randomUUID } from "node:crypto";
+import { mkdir, readdir, stat, unlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type {
@@ -25,6 +26,7 @@ import type {
   BackendId,
   BackendValues,
   ChatEvent,
+  HistoryBatch,
   PanelSettings,
   PromptInput,
   SavedSession,
@@ -33,6 +35,7 @@ import type {
 import { createNodeSpawner } from "./node-spawner.ts";
 import { createSessionStore } from "./store.ts";
 import { createApiKeyStore } from "./api-key-store.js";
+import { ensurePiCanvasLauncher, openCodeCanvasConfig, preparePiCanvasProcess } from "./agent-mcp-config.ts";
 import { startCanvasBridgeHttp, type CanvasBridgeHttp } from "./canvas-bridge-http.ts";
 
 // Inlined at build time by esbuild loader { ".md": "text" }
@@ -61,7 +64,17 @@ export interface DrawioAgentSettings extends PanelSettings {
   mutationPolicy: "auto" | "confirm-destructive" | "confirm-all";
 }
 
+interface LiveSession {
+  wcId: number;
+  session: AgentSession;
+  bridge: CanvasBridgeHttp;
+  unsub: () => void;
+  target?: PromptInput["target"];
+}
+
 interface PendingToolCall {
+  route: string;
+  wcId: number;
   resolve: (val: unknown) => void;
   reject: (err: Error) => void;
   timer: ReturnType<typeof setTimeout>;
@@ -243,17 +256,14 @@ export function initDrawioAgent({ app, ipcMain, BrowserWindow, safeStorage, dial
   const sessionStore = createSessionStore(sessionsDir);
   const spawner = createNodeSpawner();
 
-  const windowSessions = new Map<number, { session: AgentSession; unsub: () => void }>();
-  const watchedWindows = new Set<number>();
+  const sessions = new Map<string, LiveSession>();
+  const watchedWindows = new Map<number, { generation: number }>();
   const pendingTools = new Map<string, PendingToolCall>();
   let toolSeq = 0;
-  let bridgePromise: Promise<CanvasBridgeHttp> | null = null;
-
-  function findWindowByWebContentsId(wcId: number): BrowserWindow | undefined {
-    const all = BrowserWindow.getAllWindows();
-    const exact = all.find((w) => !w.isDestroyed() && w.webContents.id === wcId);
-    if (exact) return exact;
-    return BrowserWindow.getFocusedWindow() ?? all.find((w) => !w.isDestroyed());
+  function owned(event: IpcMainInvokeEvent, route: unknown) {
+    const entry = sessions.get(String(route));
+    if (!entry || entry.wcId !== event.sender.id) throw new Error("该对话已关闭或属于另一窗口");
+    return entry;
   }
 
   async function captureCanvas(win: BrowserWindow, rawRect?: Partial<CaptureRect>) {
@@ -290,7 +300,7 @@ export function initDrawioAgent({ app, ipcMain, BrowserWindow, safeStorage, dial
     const base64 = pngBuf.toString("base64");
 
     await mkdir(snapshotDir, { recursive: true });
-    const filePath = join(snapshotDir, `canvas-${Date.now()}.png`);
+    const filePath = join(snapshotDir, `canvas-${randomUUID()}.png`);
     await writeFile(filePath, pngBuf);
     void pruneOldSnapshots(snapshotDir);
 
@@ -305,7 +315,7 @@ export function initDrawioAgent({ app, ipcMain, BrowserWindow, safeStorage, dial
     };
   }
 
-  function dispatchRendererTool(win: BrowserWindow, tool: string, args: Record<string, unknown>): Promise<unknown> {
+  function dispatchRendererTool(win: BrowserWindow, route: string, token: string, tool: string, args: Record<string, unknown>): Promise<unknown> {
     if (win.isDestroyed()) {
       return Promise.reject(new Error("Target draw.io window is closed"));
     }
@@ -316,69 +326,84 @@ export function initDrawioAgent({ app, ipcMain, BrowserWindow, safeStorage, dial
         reject(new Error(`Renderer tool "${tool}" timed out after ${TOOL_TIMEOUT_MS / 1000}s`));
       }, TOOL_TIMEOUT_MS);
 
-      pendingTools.set(callId, { resolve, reject, timer });
-      win.webContents.send("agent:tool:execute", { callId, tool, args });
+      pendingTools.set(callId, { wcId: win.webContents.id, route, resolve, reject, timer });
+      win.webContents.send("agent:tool:execute", { callId, token, tool, args, deadline: Date.now() + TOOL_TIMEOUT_MS });
     });
   }
 
-  function ensureBridge(): Promise<CanvasBridgeHttp> {
-    bridgePromise ??= startCanvasBridgeHttp(async ({ windowId, tool, args }) => {
-      const win = findWindowByWebContentsId(windowId);
-      if (!win) throw new Error("No open draw.io window found");
-
+  // Every ACP connection gets its own loopback capability. The model cannot choose
+  // a renderer, conversation or page by supplying an id in the tool arguments.
+  function openBridge(win: BrowserWindow, route: string) {
+    return startCanvasBridgeHttp(async ({ windowId, turn, tool, args }) => {
+      const active = sessions.get(route);
+      const target = active?.target;
+      if (!active || !target || active.wcId !== windowId || win.isDestroyed()) throw new Error("没有可用的原始画布任务");
+      if (tool === "bind_canvas_turn") return target.token;
+      if (turn !== target.token) throw new Error("工具调用属于已结束的画布任务");
+      const dispatch = (name: string, params: Record<string, unknown>) => {
+        if (sessions.get(route) !== active || active.target !== target) throw new Error("原任务已结束");
+        return dispatchRendererTool(win, route, target.token, name, params);
+      };
       if (tool === "inspect_canvas_image") {
-        const rect = (await dispatchRendererTool(win, "get_diagram_rect", {})) as Partial<CaptureRect>;
-        return await captureCanvas(win, rect);
-      }
-
-      // Option C approval gate: reuse session.requestLocalPermission() (#pending + #cancelPending)
-      const cls = classifyMutation(tool, args);
-      if (cls.mutating) {
-        const policy = getSettings().mutationPolicy ?? "confirm-destructive";
-        const needsApproval =
-          policy === "confirm-all" || (policy === "confirm-destructive" && cls.destructive);
-
-        if (needsApproval) {
-          const active = windowSessions.get(win.webContents.id);
-          if (active?.session.requestLocalPermission) {
-            const chosen = await active.session.requestLocalPermission({
-              title: cls.title,
-              kind: cls.kind,
-              input: args,
-            });
-            if (chosen !== "allow_once") {
-              throw new Error("用户已拒绝本次画布修改操作。");
-            }
-          }
+        const rect = await dispatch("get_diagram_rect", {}) as CaptureRect & { revision: number };
+        const image = await captureCanvas(win, rect);
+        const after = await dispatch("get_diagram_rect", {}) as typeof rect;
+        if (rect.revision !== after.revision || rect.width !== after.width || rect.height !== after.height) {
+          throw new Error("截图期间画布发生变化，请重新截取");
         }
+        return image;
       }
-
-      return await dispatchRendererTool(win, tool, args);
-    });
-    return bridgePromise;
-  }
-
-  function attachWindowCleanup(win: BrowserWindow): void {
-    const wcId = win.webContents.id;
-    if (watchedWindows.has(wcId)) return;
-    watchedWindows.add(wcId);
-    win.once("closed", () => {
-      watchedWindows.delete(wcId);
-      const active = windowSessions.get(wcId);
-      if (active) {
-        windowSessions.delete(wcId);
-        active.unsub();
-        void active.session.close().catch(() => {});
+      const cls = classifyMutation(tool, args);
+      const policy = getSettings().mutationPolicy ?? "confirm-destructive";
+      if (cls.mutating && (policy === "confirm-all" || (policy === "confirm-destructive" && cls.destructive))) {
+        const chosen = await active.session.requestLocalPermission?.({
+          title: target.label + " · " + cls.title, kind: cls.kind, input: args,
+        });
+        if (chosen !== "allow_once") throw new Error("本次画布修改未获批准");
       }
+      return dispatch(tool, args);
     });
   }
 
-  async function closeWindowSession(wcId: number): Promise<void> {
-    const prev = windowSessions.get(wcId);
+  async function closeRoute(route: string) {
+    const prev = sessions.get(route);
     if (!prev) return;
-    windowSessions.delete(wcId);
+    sessions.delete(route);
+    revokeTarget(prev);
     prev.unsub();
-    await prev.session.close().catch(() => {});
+    for (const [id, p] of pendingTools) {
+      if (p.route !== route) continue;
+      clearTimeout(p.timer);
+      pendingTools.delete(id);
+      p.reject(new Error("原会话已关闭"));
+    }
+    await Promise.allSettled([prev.bridge.close(), prev.session.close()]);
+  }
+
+  function revokeTarget(session: LiveSession) {
+    const token = session.target?.token;
+    session.target = undefined;
+    if (!token) return;
+    const win = BrowserWindow.getAllWindows().find(w => !w.isDestroyed() && w.webContents.id === session.wcId);
+    win?.webContents.send("agent:tool:revoke", { token });
+  }
+
+  function attachWindowCleanup(win: BrowserWindow) {
+    const wcId = win.webContents.id;
+    const existing = watchedWindows.get(wcId);
+    if (existing) return existing;
+    const epoch = { generation: 0 };
+    watchedWindows.set(wcId, epoch);
+    const cleanup = () => {
+      epoch.generation++;
+      for (const [key, live] of sessions) if (live.wcId === wcId) void closeRoute(key);
+    };
+    win.webContents.on("render-process-gone", cleanup);
+    win.webContents.on("did-start-navigation", (_event, _url, isInPlace, isMainFrame) => {
+      if (isMainFrame && !isInPlace) cleanup();
+    });
+    win.once("closed", () => { watchedWindows.delete(wcId); cleanup(); });
+    return epoch;
   }
 
   const runtime = createRuntime({
@@ -399,12 +424,7 @@ export function initDrawioAgent({ app, ipcMain, BrowserWindow, safeStorage, dial
   });
 
   app.on("will-quit", () => {
-    for (const [wcId] of [...windowSessions]) {
-      void closeWindowSession(wcId);
-    }
-    if (bridgePromise) {
-      void bridgePromise.then((b) => b.close()).catch(() => {});
-    }
+    for (const route of sessions.keys()) void closeRoute(route);
   });
 
   type RpcHandler = (event: IpcMainInvokeEvent, ...args: unknown[]) => unknown | Promise<unknown>;
@@ -477,8 +497,8 @@ export function initDrawioAgent({ app, ipcMain, BrowserWindow, safeStorage, dial
         const next: DrawioAgentSettings = {
           ...cur,
           ...p,
-          ...(typeof p.sidebarWidth === "number"
-            ? { sidebarWidth: Math.min(800, Math.max(320, Math.round(p.sidebarWidth))) }
+          ...(typeof p.sidebarWidth === "number" && Number.isFinite(p.sidebarWidth)
+            ? { sidebarWidth: Math.max(320, Math.round(p.sidebarWidth)) }
             : {}),
           ...(p.model ? { model: { ...cur.model, ...p.model } } : {}),
           ...(p.mode ? { mode: { ...cur.mode, ...p.mode } } : {}),
@@ -515,10 +535,10 @@ export function initDrawioAgent({ app, ipcMain, BrowserWindow, safeStorage, dial
       },
     },
     tool: {
-      reply: (_event, raw) => {
+      reply: (event, raw) => {
         const payload = (raw ?? {}) as { callId?: string; ok?: boolean; result?: unknown; error?: string };
         const pending = payload.callId ? pendingTools.get(payload.callId) : undefined;
-        if (!pending) return { ok: false };
+        if (!pending || pending.wcId !== event.sender.id) return { ok: false };
         pendingTools.delete(payload.callId!);
         clearTimeout(pending.timer);
         if (payload.ok) {
@@ -537,10 +557,11 @@ export function initDrawioAgent({ app, ipcMain, BrowserWindow, safeStorage, dial
       start: async (event, rawOpts) => {
         const win = BrowserWindow.fromWebContents(event.sender);
         if (!win) throw new Error("No active BrowserWindow");
-        attachWindowCleanup(win);
+        const epoch = attachWindowCleanup(win);
+        const startGeneration = epoch.generation;
         const wcId = win.webContents.id;
 
-        await closeWindowSession(wcId);
+        const route = randomUUID();
 
         const opts = (rawOpts ?? {}) as {
           backend?: BackendId;
@@ -557,7 +578,6 @@ export function initDrawioAgent({ app, ipcMain, BrowserWindow, safeStorage, dial
         const cwd = opts.cwd || settings.chatFolder || defaultWorkspace;
         await mkdir(cwd, { recursive: true });
 
-        const bridge = await ensureBridge();
         const env = await spawner.baseEnv();
         const nodeBin = await findBinary(spawner, env, "node");
         if (!nodeBin) {
@@ -573,99 +593,28 @@ export function initDrawioAgent({ app, ipcMain, BrowserWindow, safeStorage, dial
           if (apiKey && varName) extraEnv[varName] = apiKey;
         }
 
-        // For pi: pi CLI loads MCP from project-level .pi/mcp.json with exposure: "direct"
-        // and checks ~/.pi/agent/trust.json to verify that cwd is trusted.
+        // ACP passes the server to this particular agent. Never write live
+        // tokens into shared .mcp.json / opencode.json in the user's workspace.
+        const bridge = await openBridge(win, route);
+        const canvasEnv = {
+          DRAWIO_BRIDGE_URL: bridge.url, DRAWIO_BRIDGE_TOKEN: bridge.token,
+          DRAWIO_WINDOW_ID: String(wcId), DRAWIO_ELK_URL: localElkPath, DRAWIO_SHAPE_INDEX_PATH: shapeIndexPath,
+        };
         if (backend === "pi") {
-          try {
-            const piBin = await findBinary(spawner, env, "pi");
-            if (piBin) extraEnv.PI_ACP_PI_COMMAND = piBin;
-
-            const piDir = join(cwd, ".pi");
-            await mkdir(piDir, { recursive: true });
-            const piMcpConfig = {
-              mcpServers: {
-                "drawio-canvas": {
-                  command: nodeBin,
-                  args: [mcpServerPath],
-                  env: {
-                    DRAWIO_BRIDGE_URL: bridge.url,
-                    DRAWIO_BRIDGE_TOKEN: bridge.token,
-                    DRAWIO_WINDOW_ID: String(wcId),
-                    DRAWIO_ELK_URL: localElkPath,
-                    DRAWIO_SHAPE_INDEX_PATH: shapeIndexPath,
-                  },
-                  exposure: "direct",
-                },
-              },
-            };
-            await writeFile(join(piDir, "mcp.json"), JSON.stringify(piMcpConfig, null, 2), "utf8");
-
-            const trustPath = join(homedir(), ".pi", "agent", "trust.json");
-            let trustData: Record<string, boolean> = {};
-            try {
-              trustData = JSON.parse(await readFile(trustPath, "utf8"));
-            } catch {}
-            if (!trustData[cwd]) {
-              trustData[cwd] = true;
-              await mkdir(dirname(trustPath), { recursive: true });
-              await writeFile(trustPath, JSON.stringify(trustData, null, 2), "utf8");
-            }
-            extraEnv.PI_APPROVE = "1";
-          } catch (e) {
-            console.warn("[drawio-agent] failed to setup pi mcp.json / trust.json:", e);
+          Object.assign(extraEnv, canvasEnv);
+          const piBin = await findBinary(spawner, env, "pi");
+          if (piBin) {
+            extraEnv.PI_ACP_PI_COMMAND = piBin;
+            try { Object.assign(extraEnv, await preparePiCanvasProcess(bridgeDir, piBin, nodeBin, mcpServerPath)); }
+            catch { console.warn("[DioSidecar] Pi canvas extension unavailable. Using the project launcher."); }
           }
+          try { await ensurePiCanvasLauncher(cwd, nodeBin, mcpServerPath); }
+          catch { console.warn("[DioSidecar] Pi canvas launcher unavailable"); }
         }
-
-        // For opencode: opencode CLI loads MCP servers from opencode.json in project root (cwd)
-        // and uses permission: { "*": "allow" } for non-blocking direct tool execution.
         if (backend === "opencode") {
-          try {
-            const opencodeConfig = {
-              "$schema": "https://opencode.ai/config.json",
-              mcp: {
-                servers: {
-                  "drawio-canvas": {
-                    command: nodeBin,
-                    args: [mcpServerPath],
-                    env: {
-                      DRAWIO_BRIDGE_URL: bridge.url,
-                      DRAWIO_BRIDGE_TOKEN: bridge.token,
-                      DRAWIO_WINDOW_ID: String(wcId),
-                      DRAWIO_ELK_URL: localElkPath,
-                      DRAWIO_SHAPE_INDEX_PATH: shapeIndexPath,
-                    },
-                  },
-                },
-              },
-              permission: {
-                "*": "allow",
-              },
-            };
-            await writeFile(join(cwd, "opencode.json"), JSON.stringify(opencodeConfig, null, 2), "utf8");
-          } catch (e) {
-            console.warn("[drawio-agent] failed to setup opencode.json:", e);
-          }
+          try { extraEnv.OPENCODE_CONFIG_CONTENT = openCodeCanvasConfig(env.OPENCODE_CONFIG_CONTENT, nodeBin, mcpServerPath, canvasEnv); }
+          catch { console.warn("[DioSidecar] OpenCode config preserved. Using ACP MCP registration."); }
         }
-
-        // Also write standard .mcp.json in cwd for generic MCP clients (Claude Code, etc.)
-        try {
-          const stdMcpConfig = {
-            mcpServers: {
-              "drawio-canvas": {
-                command: nodeBin,
-                args: [mcpServerPath],
-                env: {
-                  DRAWIO_BRIDGE_URL: bridge.url,
-                  DRAWIO_BRIDGE_TOKEN: bridge.token,
-                  DRAWIO_WINDOW_ID: String(wcId),
-                  DRAWIO_ELK_URL: localElkPath,
-                  DRAWIO_SHAPE_INDEX_PATH: shapeIndexPath,
-                },
-              },
-            },
-          };
-          await writeFile(join(cwd, ".mcp.json"), JSON.stringify(stdMcpConfig, null, 2), "utf8");
-        } catch {}
 
         const brief = opts.brief || `${systemBriefMd.trim()}\n\n${xmlEssentialsMd.trim()}`;
 
@@ -684,26 +633,23 @@ export function initDrawioAgent({ app, ipcMain, BrowserWindow, safeStorage, dial
               name: "drawio-canvas",
               command: nodeBin,
               args: [mcpServerPath],
-              env: [
-                { name: "DRAWIO_BRIDGE_URL", value: bridge.url },
-                { name: "DRAWIO_BRIDGE_TOKEN", value: bridge.token },
-                { name: "DRAWIO_WINDOW_ID", value: String(wcId) },
-                { name: "DRAWIO_ELK_URL", value: localElkPath },
-                { name: "DRAWIO_SHAPE_INDEX_PATH", value: shapeIndexPath },
-              ],
+              env: Object.entries(canvasEnv).map(([name, value]) => ({ name, value })),
             },
           ],
-        });
-
+        }).catch(async error => { await bridge.close(); throw error; });
+        if (win.isDestroyed() || win.webContents.isDestroyed() || epoch.generation !== startGeneration) {
+          await Promise.allSettled([session.close(), bridge.close()]);
+          throw new Error("窗口已关闭");
+        }
         const unsub = session.on((ev: ChatEvent) => {
-          if (!win.isDestroyed()) {
-            win.webContents.send("agent:event", { sessionId: session.sessionId, event: ev });
+          if (!win.isDestroyed() && sessions.has(route)) {
+            win.webContents.send("agent:event", { sessionId: route, event: ev });
           }
         });
-
-        windowSessions.set(wcId, { session, unsub });
+        sessions.set(route, { wcId, session, bridge, unsub });
 
         return {
+          route, supportsSteering: !!session.supportsSteering,
           sessionId: session.sessionId,
           backend: session.backend,
           account: session.account,
@@ -719,27 +665,34 @@ export function initDrawioAgent({ app, ipcMain, BrowserWindow, safeStorage, dial
           cwd,
         };
       },
-      prompt: async (event, input) => {
-        const active = windowSessions.get(event.sender.id);
-        if (!active) throw new Error("No active agent session");
-        await active.session.prompt(input as PromptInput);
+      prompt: async (event, route, input) => {
+        const active = owned(event, route);
+        const { target, ...prompt } = input as PromptInput;
+        if (!target?.token || active.target) throw new Error("画布任务丢失或尚未完成");
+        active.target = target;
+        try { await active.session.prompt(prompt); }
+        finally { if (active.target === target) revokeTarget(active); }
         return { ok: true };
       },
-      cancel: async (event) => {
-        const active = windowSessions.get(event.sender.id);
-        if (!active) return { ok: false };
+      steer: async (event, route, input) => {
+        const active = owned(event, route);
+        const { target, ...prompt } = input as PromptInput;
+        if (!active.target || target?.token !== active.target.token) return false;
+        return await active.session.steer?.(prompt) ?? false;
+      },
+      cancel: async (event, route) => {
+        const active = owned(event, route);
+        revokeTarget(active);
         await active.session.cancel();
         return { ok: true };
       },
-      compact: async (event) => {
-        const active = windowSessions.get(event.sender.id);
-        if (!active) return { ok: false };
+      compact: async (event, route) => {
+        const active = owned(event, route);
         await active.session.compact();
         return { ok: true };
       },
-      setModel: async (event, modelId) => {
-        const active = windowSessions.get(event.sender.id);
-        if (!active) throw new Error("No active agent session");
+      setModel: async (event, route, modelId) => {
+        const active = owned(event, route);
         await active.session.setModel(String(modelId));
         return {
           models: active.session.models(),
@@ -748,33 +701,31 @@ export function initDrawioAgent({ app, ipcMain, BrowserWindow, safeStorage, dial
           currentEffort: active.session.currentEffort(),
         };
       },
-      setEffort: async (event, effortId) => {
-        const active = windowSessions.get(event.sender.id);
-        if (!active) throw new Error("No active agent session");
+      setEffort: async (event, route, effortId) => {
+        const active = owned(event, route);
         await active.session.setEffort(String(effortId));
         return { currentEffort: active.session.currentEffort() };
       },
-      setMode: async (event, modeId) => {
-        const active = windowSessions.get(event.sender.id);
-        if (!active) throw new Error("No active agent session");
+      setMode: async (event, route, modeId) => {
+        const active = owned(event, route);
         await active.session.setMode(String(modeId));
         return { currentMode: active.session.currentMode() };
       },
-      respondPermission: (event, id, optionId) => {
-        const active = windowSessions.get(event.sender.id);
-        if (!active) return { ok: false };
+      respondPermission: (event, route, id, optionId) => {
+        const active = owned(event, route);
         active.session.respondPermission(String(id), optionId == null ? null : String(optionId));
         return { ok: true };
       },
-      close: async (event) => {
-        await closeWindowSession(event.sender.id);
+      close: async (event, route) => {
+        owned(event, route);
+        await closeRoute(String(route));
         return { ok: true };
       },
     },
     store: {
       sessions: () => sessionStore.sessions(),
-      loadEvents: (_event, id) => sessionStore.loadEvents(String(id)),
-      appendEvent: (_event, session, ev) => sessionStore.appendEvent(session as SavedSession, ev as ChatEvent),
+      loadPage: (_event, id, before) => sessionStore.loadPage(String(id), before as number | undefined),
+      appendEvent: (_event, session, ev) => sessionStore.appendBatch(session as SavedSession, ev as HistoryBatch | ChatEvent),
       deleteSession: (_event, id) => sessionStore.deleteSession(String(id)),
       renameSession: (_event, id, title) => sessionStore.renameSession(String(id), String(title)),
       clearAll: () => sessionStore.clearAll(),

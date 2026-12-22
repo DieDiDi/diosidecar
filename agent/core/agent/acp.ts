@@ -14,6 +14,7 @@ import { JsonRpcPeer, MethodNotFound, type IncomingHandler } from "./jsonrpc.ts"
 const ACP_PROTOCOL_VERSION = 1;
 
 export interface InitializeResult {
+  _meta?: { steering?: { supported?: boolean } };
   protocolVersion: number;
   agentCapabilities?: {
     loadSession?: boolean;

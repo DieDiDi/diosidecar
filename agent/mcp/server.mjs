@@ -43,7 +43,7 @@ function ensureShapeIndex() {
   return { index: shapeIndexCache, tagMap: shapeTagMapCache };
 }
 
-async function callBridge(tool, args) {
+async function callBridge(tool, args, turn) {
   if (!BRIDGE_URL || !BRIDGE_TOKEN) {
     throw new Error("draw.io bridge env (DRAWIO_BRIDGE_URL / DRAWIO_BRIDGE_TOKEN) not configured");
   }
@@ -53,7 +53,7 @@ async function callBridge(tool, args) {
       "Content-Type": "application/json",
       Authorization: `Bearer ${BRIDGE_TOKEN}`,
     },
-    body: JSON.stringify({ windowId: WINDOW_ID, tool, args }),
+    body: JSON.stringify({ windowId: WINDOW_ID, turn, tool, args }),
   });
   const data = await resp.json().catch(() => ({ ok: false, error: `HTTP ${resp.status}` }));
   if (!resp.ok || !data.ok) {
@@ -66,7 +66,7 @@ const TOOLS = [
   {
     name: "get_diagram_summary",
     description:
-      "Read the active draw.io page's file info, current selection, and a compact summary of up to 50 cells (id, kind, label, parent, source/target).",
+      "Read the turn's bound draw.io page, captured selection, and a compact summary of up to 50 cells (id, kind, label, parent, source/target).",
     inputSchema: {
       type: "object",
       properties: {},
@@ -75,7 +75,7 @@ const TOOLS = [
   {
     name: "get_cells_detail",
     description:
-      "Read full details (raw label/HTML, style string, exact geometry x/y/w/h, parent, endpoints) for specific cell IDs on the active draw.io page.",
+      "Read full details (raw label/HTML, style string, exact geometry x/y/w/h, parent, endpoints) for specific cell IDs on the bound draw.io page.",
     inputSchema: {
       type: "object",
       properties: {
@@ -172,7 +172,7 @@ const TOOLS = [
   {
     name: "insert_xml",
     description:
-      "Insert draw.io <mxGraphModel> XML onto the live canvas (or replace the current page while preserving Cmd+Z undo). Automatically runs repair-xml, role shorthand expansion (role=step|decision|start|end|error|data|external|container), container/edge normalization, and optional offline ELK auto-layout.",
+      "Insert draw.io <mxGraphModel> XML onto the live canvas (or replace the bound page while preserving Cmd+Z undo). Automatically runs repair-xml, role shorthand expansion (role=step|decision|start|end|error|data|external|container), container/edge normalization, and optional offline ELK auto-layout.",
     inputSchema: {
       type: "object",
       properties: {
@@ -192,7 +192,7 @@ const TOOLS = [
         },
         replaceCurrentPage: {
           type: "boolean",
-          description: "If true, replaces all cells on the active page inside a single undoable transaction.",
+          description: "If true, replaces all cells on the bound page inside a single undoable transaction.",
         },
       },
       required: ["xml"],
@@ -279,6 +279,8 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       return { content: [{ type: "text", text: blocks.join("\n\n") }] };
     }
 
+    const turn = await callBridge("bind_canvas_turn", {});
+
     if (name === "insert_xml") {
       const rawXml = String(args.xml || "");
       const repaired = repairDiagramXml(rawXml);
@@ -301,14 +303,14 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         position: args.position,
         replaceCurrentPage: Boolean(args.replaceCurrentPage),
         repairs: repaired.repairs,
-      });
+      }, turn);
       return {
         content: [{ type: "text", text: JSON.stringify({ ...result, layoutNote: layoutNote || undefined }) }],
       };
     }
 
     if (name === "inspect_canvas_image") {
-      const snap = await callBridge("inspect_canvas_image", {});
+      const snap = await callBridge("inspect_canvas_image", {}, turn);
       return {
         content: [
           {
@@ -325,7 +327,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
     }
 
     // All remaining live canvas tools forward directly to Electron Main -> Renderer
-    const result = await callBridge(name, args);
+    const result = await callBridge(name, args, turn);
     return {
       content: [{ type: "text", text: JSON.stringify(result) }],
     };

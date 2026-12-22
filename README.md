@@ -139,6 +139,13 @@ You can also open the sidebar from the top toolbar **Agent** button or **Extras 
 
 ---
 
+## Parallel chats and background editing
+
+- Use the header’s plus button to open another conversation. Running turns retain the page and selection captured at Send while you switch pages, switch conversations, or hide the sidebar.
+- Each conversation keeps its own draft and reading position. A compatible agent can confirm a follow-up on the same target during a turn. Other follow-ups queue with their captured target.
+- Locate a completed edit from its result bar or use native Undo. Closing the target document or changing a field the agent also plans to edit blocks that mutation. Canvas screenshots require the original page to be visible.
+- History loads in pages of ten turns. When saving fails, use Retry save or Copy chat. A save retry only writes history.
+
 ## Canvas MCP Tools (`drawio-canvas`)
 
 | Tool | Type | Description |

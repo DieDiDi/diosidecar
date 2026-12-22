@@ -5,6 +5,7 @@ import { createServer, type Server } from "node:http";
 
 export interface ToolDispatchRequest {
   windowId: number;
+  turn?: string;
   tool: string;
   args: Record<string, unknown>;
 }
@@ -62,6 +63,7 @@ export async function startCanvasBridgeHttp(
         const windowId = typeof parsed.windowId === "number" ? parsed.windowId : Number(parsed.windowId ?? 0);
         const result = await onToolCall({
           windowId,
+          turn: typeof parsed.turn === "string" ? parsed.turn : undefined,
           tool: parsed.tool,
           args: (parsed.args && typeof parsed.args === "object" ? parsed.args : {}) as Record<string, unknown>,
         });

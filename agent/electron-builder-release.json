@@ -25,6 +25,8 @@
     "!drawio/src/main/webapp/mxgraph/mxClient.js",
     "!node_modules/@cantoo/pdf-lib/{cjs,dist,src,ts3.4}{,/**}",
     "!agent/node_modules{,/**}",
+    "!agent/test{,/**}",
+    "!src/test{,/**}",
     "!agent/core{,/**}",
     "!agent/drawio{,/**}",
     "!agent/main{,/**}",

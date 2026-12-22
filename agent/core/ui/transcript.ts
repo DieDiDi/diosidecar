@@ -16,7 +16,7 @@ export type Block =
 
 export type Stop = "end_turn" | "cancelled" | "max_tokens" | "refusal" | "error";
 
-export interface UserMessage { role: "user"; id: string; text: string; chips: ChipSummary[] }
+export interface UserMessage { role: "user"; id: string; text: string; chips: ChipSummary[]; canvasKey?: string }
 export interface AssistantMessage { role: "assistant"; id: string; blocks: Block[]; done: boolean; stop?: Stop; usage?: Usage }
 export interface NoticeMessage { role: "notice"; id: string; level: "info" | "warn" | "error"; message: string; hint?: string; compacted?: boolean; context?: { used: number; size: number } }
 export type Message = UserMessage | AssistantMessage | NoticeMessage;
@@ -65,7 +65,7 @@ export function applyEvent(state: TranscriptState, ev: ChatEvent): TranscriptSta
   switch (ev.t) {
     case "user": {
       const i = state.messages.findIndex((m) => m.role === "user" && m.id === ev.id);
-      const msg: UserMessage = { role: "user", id: ev.id, text: ev.text, chips: ev.chips };
+      const msg: UserMessage = { role: "user", id: ev.id, text: ev.text, chips: ev.chips, canvasKey: ev.canvasKey };
       return i < 0 ? { ...state, messages: [...state.messages, msg] } : { ...state, messages: replaceAt(state.messages, i, msg) };
     }
     case "turn_start":
@@ -113,6 +113,7 @@ export function applyEvent(state: TranscriptState, ev: ChatEvent): TranscriptSta
       const msg: NoticeMessage = { role: "notice", id: `notice-${n}`, level: ev.level, message: ev.message, ...(ev.hint ? { hint: ev.hint } : {}), ...(ev.compacted ? { compacted: true } : {}), ...(ev.context ? { context: ev.context } : {}) };
       return { ...state, messages: [...state.messages, msg], notices: n };
     }
+    default: return state; // newer or damaged history entries cannot break replay
   }
 }
 

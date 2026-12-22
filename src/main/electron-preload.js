@@ -135,7 +135,7 @@ contextBridge.exposeInMainWorld(
 	'drawioAgent', {
 		rpc: (target, method, ...args) => ipcRenderer.invoke('agent:rpc', { target, method, args }),
 		on: (channel, listener) => {
-			if (!['agent:event', 'agent:tool:execute', 'agent:settings:changed'].includes(channel)) {
+			if (!['agent:event', 'agent:tool:execute', 'agent:tool:revoke', 'agent:settings:changed'].includes(channel)) {
 				throw new Error('Blocked drawioAgent channel: ' + channel);
 			}
 			const wrapped = (_event, data) => listener(data);

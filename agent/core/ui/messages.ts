@@ -182,6 +182,36 @@ function noticeView(m: NoticeMessage, actions: MsgActions): HTMLElement {
 export class Feed {
   readonly el: HTMLElement;
   private scroller: HTMLElement;
+  private observer?: ResizeObserver;
+  bookmark(anchorWhileFollowing = false) {
+    const s = this.scroller;
+    const top = s.getBoundingClientRect().top;
+    let anchor: { id?: string; offset?: number } = {};
+    const heights = new Map<string, number>();
+    if (!this.follow.on || anchorWhileFollowing) for (const [id, view] of this.views) {
+      const r = view.el.getBoundingClientRect();
+      if (r.height > 0) heights.set(id, r.height);
+      if (!anchor.id && r.bottom > top) anchor = { id, offset: r.top - top };
+    }
+    return { ...anchor, heights, width: s.clientWidth, top: s.scrollTop, follow: this.follow.on };
+  }
+  restore(bookmark?: ReturnType<Feed["bookmark"]>) {
+    // Replayed messages are already known to the reader. Avoid entry transforms
+    // and feed Chromium the previous sizes for off-screen content-visibility rows.
+    const s = this.scroller;
+    const width = s.clientWidth;
+    for (const [id, view] of this.views) {
+      view.el.style.animation = "none";
+      const height = bookmark?.width === width && bookmark.heights.get(id);
+      if (height) view.el.style.containIntrinsicBlockSize = "auto " + height + "px";
+    }
+    if (!bookmark || bookmark.follow) { this.toBottom(false); return; }
+    const view = bookmark.id && this.views.get(bookmark.id);
+    s.scrollTop = bookmark.top;
+    if (view) s.scrollTop += view.el.getBoundingClientRect().top - s.getBoundingClientRect().top - (bookmark.offset ?? 0);
+    this.take({ ...pinned(s), on: false });
+  }
+  dispose() { this.observer?.disconnect(); this.pace.drop(); }
   private inner: HTMLElement;
   private line = new WorkLine();
   private pace = new Pacer((t) => this.line.show(t), CLOCK);
@@ -222,6 +252,7 @@ export class Feed {
     const RO = env.win.ResizeObserver;
     if (RO) {
       const ro = new RO(() => { if (this.follow.on) this.toBottom(false); });
+      this.observer = ro;
       ro.observe(this.inner);
       ro.observe(this.scroller); // the feed itself shrinking (the composer grew)
     }
@@ -339,5 +370,5 @@ export class Feed {
     if (this.lastState) this.update(this.lastState, this.lastRetry);
   }
 
-  clear(): void { this.reset(); clear(this.live); this.syncEmpty(); }
+  clear(): void { this.lastState = null; this.pending = null; this.reset(); clear(this.live); this.syncEmpty(); }
 }

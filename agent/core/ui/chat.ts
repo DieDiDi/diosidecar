@@ -2,7 +2,8 @@
 // Sourced from plugin/src/ui/chat.ts in 54yyyu/zotero-mcp. See THIRD_PARTY_NOTICES.md.
 // The conversation: the transcript state, the agent session behind it, and saving. No DOM here; the panel
 // renders `tr` whenever `onChange` fires.
-import type { AgentSession, ChatEvent, ContextChip, PanelHost, PanelSettings, SavedSession } from "../types.ts";
+import { HistoryWriter } from "./history-writer.ts";
+import type { AgentSession, CanvasTurn, ChatEvent, ContextChip, PanelHost, PanelSettings, SavedSession } from "../types.ts";
 import { cleanTitle, clip, errMessage, nextId } from "./dom.ts";
 import { summary } from "./context.ts";
 import { chipHash, planContext } from "./economy.ts";
@@ -30,7 +31,20 @@ export interface ChatDeps {
   shownChanged(): void;
 }
 
+interface FollowUp { text: string; used: ContextChip[]; target: CanvasTurn; mode?: string }
 export class Chat {
+  readonly queued: FollowUp[] = [];
+  readonly history: HistoryWriter;
+  olderCursor = 0;
+  loading = false;
+  active?: FollowUp;
+  injecting?: FollowUp;
+  lastSupplement = "";
+  private cancelled = false;
+  private closed = false;
+  private pendingPermissions = new Set<string>();
+  get needsApproval() { return this.pendingPermissions.size > 0; }
+  get waiting() { return !!this.injecting; }
   tr: TranscriptState = emptyTranscript();
   session: AgentSession | null = null;
   starting: Promise<AgentSession> | null = null;
@@ -53,6 +67,7 @@ export class Chat {
 
   constructor(deps: ChatDeps) {
     this.d = deps;
+    this.history = new HistoryWriter((session, batch) => deps.host.appendEvent(session, batch), deps.onChange);
     this.persister = new Persister((ev) => this.write(ev));
   }
 
@@ -65,11 +80,16 @@ export class Chat {
     return h !== undefined && (c.kind === "reader" || c.kind === "item" || c.kind === "collection" || h === chipHash(c));
   }
 
-  get busy(): boolean { return this.sending || this.tr.running !== null; }
+  get busy(): boolean { return this.sending || this.waiting || this.tr.running !== null; }
 
   /** Fold an event into the transcript, ask for a render, and save it. */
   dispatch(ev: ChatEvent, persist = true): void {
     if (ev.t === "notice" && ev.compacted) { this.sent.clear(); this.shown.clear(); this.d.shownChanged(); } // the summary may have dropped what was sent
+    if (ev.t === "permission") {
+      if (ev.resolved !== undefined) this.pendingPermissions.delete(ev.id);
+      else this.pendingPermissions.add(ev.id);
+    }
+    if (ev.t === "turn_end") this.pendingPermissions.clear();
     this.tr = applyEvent(this.tr, ev);
     this.d.onChange();
     if (persist && (this.saved || ev.t === "user")) this.persister.push(ev);
@@ -78,7 +98,7 @@ export class Chat {
   private write(ev: ChatEvent): void {
     if (!this.saved) return;
     this.saved = { ...this.saved, updatedAt: Date.now(), ...(this.session ? { agentSessionId: this.session.sessionId } : {}) };
-    this.d.host.appendEvent(this.saved, ev).catch(() => { /* a failed save must not stop the chat */ });
+    this.history.add(this.saved, ev);
   }
 
   async ensureSession(): Promise<AgentSession> {
@@ -90,13 +110,14 @@ export class Chat {
       const set = host.getSettings();
       const prep = await host.prepareSession(this.resume?.cwd);
       this.cwd = prep.cwd;
+      const backend = this.saved?.backend ?? set.backend;
       const sess = await host.runtime.start({
-        backend: set.backend, cwd: prep.cwd, brief: prep.brief, env: prep.env,
-        ...(set.model[set.backend] ? { model: set.model[set.backend] } : {}),
-        ...(set.mode[set.backend] ? { mode: set.mode[set.backend] } : {}),
-        ...(set.effort[set.backend] ? { effort: set.effort[set.backend] } : {}),
-        ...(!ownProviders(set.backend) ? { auth: set.auth[set.backend] } : {}),
-        ...(this.resume?.agentSessionId ? { resumeSessionId: this.resume.agentSessionId } : {}),
+        backend, cwd: prep.cwd, brief: prep.brief, env: prep.env,
+        ...(set.model[backend] ? { model: set.model[backend] } : {}),
+        ...(set.mode[backend] ? { mode: set.mode[backend] } : {}),
+        ...(set.effort[backend] ? { effort: set.effort[backend] } : {}),
+        ...(!ownProviders(backend) ? { auth: set.auth[backend] } : {}),
+        ...(backend !== "custom" && this.resume?.agentSessionId ? { resumeSessionId: this.resume.agentSessionId } : {}),
       });
       if (gen !== this.gen) { void sess.close().catch(() => {}); throw new Error("cancelled"); }
       this.session = sess;
@@ -105,7 +126,13 @@ export class Chat {
       this.unsub = sess.on((ev) => {
         if (ev.t === "session_title") this.takeAgentTitle(ev.title); // before dispatch: the persist writes the new title to the index
         this.dispatch(ev);
-        if (ev.t === "turn_end") { this.d.turnEnded(ev.stop); this.persister.flush(); }
+        if (ev.t === "turn_start") void this.supplement();
+        if (ev.t === "turn_end") {
+          this.d.turnEnded(ev.stop);
+          this.persister.flush();
+          // Electron can deliver the prompt reply before the final streamed event.
+          this.advance();
+        }
       });
       return sess;
     })();
@@ -125,29 +152,107 @@ export class Chat {
     this.d.sessionChanged();
   }
 
-  async send(text: string, used: ContextChip[]): Promise<void> {
-    if (this.busy || this.d.blockReason()) return;
+  send(text: string, used: ContextChip[]): boolean {
+    if (this.closed || this.loading || this.d.blockReason()) return false;
+    try {
+      const target = this.d.host.captureTurn();
+      const item = { text, used, target, mode: this.session?.currentMode() };
+      if (this.busy || this.queued.length) {
+        this.queued.push(item);
+        this.d.onChange();
+        if (this.queued.length === 1) void this.supplement();
+        this.advance();
+      } else void this.run(item);
+      return true;
+    } catch (e) {
+      this.dispatch({ t: "notice", level: "error", message: errMessage(e) }, false);
+      return false;
+    }
+  }
+
+  unqueue(index: number) {
+    const item = this.queued[index];
+    if (!item || item === this.injecting) return;
+    this.queued.splice(index, 1);
+    this.d.host.releaseTurn(item.target.token);
+    this.d.onChange();
+    if (index === 0) void this.supplement();
+  }
+
+  private async supplement() {
+    const item = this.queued[0], active = this.active, session = this.session;
+    if (!item || this.injecting || !active || !session?.supportsSteering || !session.steer || this.cancelled ||
+        !this.tr.running || active.target.key !== item.target.key || item.mode !== session.currentMode()) return;
+    this.injecting = item;
+    this.d.onChange();
+    let attempted = false;
+    try {
+      const next = new Map(this.sent);
+      const plan = planContext(item.used, next);
+      const ctx = this.d.host.describeContext(plan);
+      if (ctx.images.length && !session.supportsImages) return;
+      const said = await this.d.expand(item.text, this.cwd);
+      if (this.active !== active || this.cancelled || !this.tr.running || this.injecting !== item) return;
+      attempted = true;
+      const accepted = await session.steer({
+        text: [ctx.text, said].filter(Boolean).join("\n\n"), target: active.target,
+        ...(ctx.images.length ? { images: ctx.images } : {}),
+      });
+      if (!accepted || this.injecting !== item) return;
+      this.queued.shift();
+      this.d.host.releaseTurn(item.target.token);
+      this.lastSupplement = item.text;
+      this.sent = next;
+      this.lastContext = plan;
+      this.dispatch({ t: "user", id: nextId("u") + Date.now().toString(36), text: item.text, canvasKey: active.target.key,
+        chips: plan.filter(c => !c.repeat).map(summary), steered: true });
+    } catch (e) {
+      // An ambiguous response must not replay a potentially accepted canvas edit.
+      if (attempted && this.injecting === item) {
+        this.queued.shift();
+        this.d.host.releaseTurn(item.target.token);
+        this.dispatch({ t: "notice", level: "warn", message: "未能确认补充要求是否送达，已避免重复发送。\n" + item.text + "\n" + errMessage(e) });
+      }
+    } finally {
+      this.injecting = undefined;
+      this.d.onChange();
+      if (this.queued[0] !== item) void this.supplement();
+      this.advance();
+    }
+  }
+
+  private advance() {
+    if (this.closed || this.busy || !this.queued.length) return;
+    void this.run(this.queued.shift()!);
+  }
+
+  private async run(item: FollowUp) {
+    const { text, used, target } = item;
     const host = this.d.host;
+    this.active = item;
+    this.lastSupplement = "";
+    this.cancelled = false;
     if (!this.saved) {
       const set = host.getSettings();
       // The chat's name starts on the first filled rung of its source's chain: agent summary can never be ready
       // here (it arrives during the turn), so agent falls to the focused paper, then the question. The source is
       // snapshotted onto the chat: changing the setting later never re-rules an existing conversation.
       const titleSource = set.titleSource;
-      const paper = titleSource === "question" ? null : host.paperTitle(used);
-      this.saved = { id: nextId("s") + Date.now().toString(36), title: paper ? clip(paper, 80) : clip(text, 60), titleSource, backend: set.backend, cwd: this.resume?.cwd ?? "", agentSessionId: this.resume?.agentSessionId ?? "", updatedAt: Date.now() };
+      const paper = titleSource === "question" ? null : target.label;
+      this.saved = { id: crypto.randomUUID(), title: paper ? clip(paper, 80) : clip(text, 60), titleSource, filePath: target.filePath, backend: set.backend, cwd: this.resume?.cwd ?? "", agentSessionId: this.resume?.agentSessionId ?? "", updatedAt: Date.now() };
     }
     this.sending = true;
     // The bubble shows what the composer showed: context already in this chat is only named to the agent, not shown again.
     const fresh = used.filter((c) => !this.isShown(c));
     for (const c of used) this.shown.set(c.id, chipHash(c));
     this.d.shownChanged();
-    this.dispatch({ t: "user", id: nextId("u") + Date.now().toString(36), text, chips: fresh.map(summary) });
+    this.dispatch({ t: "user", id: nextId("u") + Date.now().toString(36), text, canvasKey: target.key, chips: fresh.map(summary) });
     try {
       const starting = this.ensureSession();
       // The focused paper's metadata and full-text file, prepared while the session starts (never longer than 1.5 s after).
       const paper = host.paperContext(used, starting).catch(() => [] as ContextChip[]);
       const sess = await starting;
+      if (this.cancelled || this.closed) return;
       this.saved = { ...this.saved, agentSessionId: sess.sessionId, cwd: this.cwd || this.saved.cwd };
       let ctx = { text: "", images: [] as { mime: string; data: string }[] };
       const extra = await paper;
@@ -160,16 +265,21 @@ export class Chat {
       } catch { /* the question still goes */ }
       if (ctx.images.length && !sess.supportsImages) this.dispatch({ t: "notice", level: "warn", message: t("chat.noImages") });
       const said = await this.d.expand(text, this.cwd);
+      if (this.cancelled || this.closed) return;
       await sess.prompt({
-        text: [ctx.text, said].filter(Boolean).join("\n\n"),
+        target: { token: target.token, label: target.label },
+        text: ["本轮画布工具绑定发送时的页面 " + target.label + "。其他页面的引用只供参考。", ctx.text, said].filter(Boolean).join("\n\n"),
         ...(sess.supportsImages && ctx.images.length ? { images: ctx.images } : {}),
       });
     } catch (e) {
       await this.fail(e);
     } finally {
       this.sending = false;
-      this.persister.flush();
+      this.active = undefined;
+      host.releaseTurn(target.token);
+      this.flush();
       this.d.onChange();
+      this.advance();
     }
   }
 
@@ -214,8 +324,9 @@ export class Chat {
       await this.fail(e);
     } finally {
       this.sending = this.compacting = false;
-      this.persister.flush();
+      this.flush();
       this.d.onChange();
+      this.advance();
     }
   }
 
@@ -232,6 +343,8 @@ export class Chat {
   }
 
   async stop(): Promise<void> {
+    this.cancelled = true;
+    if (this.active) this.d.host.releaseTurn(this.active.target.token);
     const s = this.session;
     if (!s) return;
     // A question nobody answered is cancelled with the turn.
@@ -244,7 +357,13 @@ export class Chat {
   retry(assistantId: string): void {
     const u = promptFor(this.tr, assistantId);
     if (!u || this.busy) return;
-    void this.send(u.text, u.chips.map((c) => ({ ...c, auto: false, pinned: false })));
+    const { token, key } = this.d.host.captureTurn();
+    this.d.host.releaseTurn(token);
+    if (u.canvasKey !== key) {
+      this.dispatch({ t: "notice", level: "warn", message: "原消息的画布或选区已有变化，请确认目标后重新发送。" }, false);
+      return;
+    }
+    void this.send(u.text, u.chips.map(c => ({ ...c, auto: false, pinned: false })));
   }
 
   answerPermission(turn: string, permId: string, optionId: string): void {
@@ -265,35 +384,44 @@ export class Chat {
     await this.d.host.setSettings({ [kind]: { ...s[kind], [backend]: id } } as Partial<PanelSettings>);
   }
 
-  /** A new, empty chat. */
-  async reset(): Promise<void> {
+  async dispose() {
+    this.closed = true;
+    this.injecting = undefined;
+    for (const item of this.queued.splice(0)) this.d.host.releaseTurn(item.target.token);
     if (this.busy) await this.stop();
-    this.persister.flush();
+    this.flush();
     await this.closeSession();
-    this.tr = emptyTranscript();
-    this.saved = null;
-    this.resume = null;
-    this.sending = false;
-    this.lastContext = [];
-    this.shown.clear();
-    this.d.shownChanged();
-    this.d.onChange();
   }
 
-  /** Open a saved chat; the agent is started again (and resumes it) on the next send. */
-  async load(s: SavedSession): Promise<void> {
-    await this.reset();
+  async load(s: SavedSession) {
+    this.saved = this.resume = s;
+    this.loading = true;
     try {
-      this.tr = replay(await this.d.host.loadEvents(s.id));
-      // A save that ends mid-turn (a crash) must not look like it is still streaming.
+      const page = await this.d.host.loadPage(s.id);
+      this.history.resume(page.size);
+      this.olderCursor = page.before;
+      this.tr = replay(page.events);
       if (this.tr.running) this.tr = applyEvent(this.tr, { t: "turn_end", turn: this.tr.running, stop: "cancelled" });
+      if (page.skipped) this.dispatch({ t: "notice", level: "warn", message: "有 " + page.skipped + " 条历史记录无法显示，原文件已保留。" }, false);
     } catch (e) {
       this.tr = replay([{ t: "notice", level: "error", message: t("chat.loadFailed", { error: errMessage(e) }) }]);
-    }
-    this.saved = s;
-    this.resume = s;
-    this.d.onChange();
+    } finally { this.loading = false; this.d.onChange(); }
   }
 
-  flush(): void { this.persister.flush(); }
+  async older() {
+    if (!this.saved || this.loading || !this.olderCursor) return;
+    this.loading = true;
+    const cursor = this.olderCursor;
+    try {
+      const page = await this.d.host.loadPage(this.saved.id, cursor);
+      this.olderCursor = page.before;
+      if (page.skipped) this.dispatch({ t: "notice", level: "warn", message: "有 " + page.skipped + " 条历史记录无法显示，原文件已保留。" }, false);
+      const prior = replay(page.events).messages.map(m => m.role === "notice" ? { ...m, id: cursor + "-" + m.id } : m);
+      this.tr = { ...this.tr, messages: [...prior, ...this.tr.messages] };
+    } catch (e) {
+      this.dispatch({ t: "notice", level: "error", message: errMessage(e) }, false);
+    } finally { this.loading = false; this.d.onChange(); }
+  }
+
+  flush() { this.persister.flush(); return this.history.flush(); }
 }

@@ -13,6 +13,7 @@
 
 /** Enough to find a thing in Zotero again. Page numbers are 0-based `pageIndex` plus the printed `pageLabel`. */
 export interface ZoteroRef {
+  canvasKey?: string;
   /** 1 = My Library; a group library's id otherwise. */
   libraryID: number;
   itemKey?: string;
@@ -76,7 +77,7 @@ export interface Usage {
  * list of them, replayed through the same function. Events that carry an `id` are upserts.
  */
 export type ChatEvent =
-  | { t: "user"; id: string; text: string; chips: ChipSummary[] }
+  | { t: "user"; id: string; text: string; chips: ChipSummary[]; steered?: boolean; canvasKey?: string }
   | { t: "turn_start"; turn: string }
   | { t: "thought"; turn: string; delta: string }
   | { t: "text"; turn: string; delta: string }
@@ -158,7 +159,10 @@ export interface StartOpts {
   locked?: boolean;
 }
 
+/** Token indexes a renderer-only target. Never interpreted as a path or an ACP permission. */
+export interface CanvasTurn { token: string; label: string; key: string; filePath: string }
 export interface PromptInput {
+  target?: Pick<CanvasTurn, "token" | "label">;
   text: string;
   images?: { mime: string; data: string }[];
 }
@@ -185,6 +189,8 @@ export interface AgentSession {
   on(listener: (ev: ChatEvent) => void): () => void;
   /** Runs one turn; resolves when it ends (its `turn_end` has been emitted). Rejects only if the bridge died. */
   prompt(input: PromptInput): Promise<void>;
+  readonly supportsSteering?: boolean;
+  steer?(input: PromptInput): Promise<boolean>;
   cancel(): Promise<void>;
   /** The bridge offers `/compact` (claude-agent-acp does) and the conversation has begun: `compact()` can run. */
   readonly canCompact: boolean;
@@ -372,6 +378,9 @@ export interface Appearance {
   density: "compact" | "comfortable";
 }
 
+export interface HistoryBatch { id: string; offset: number; events: ChatEvent[] }
+export interface HistoryPage { events: ChatEvent[]; before: number; size: number; skipped: number }
+
 export interface SavedSession {
   id: string;
   title: string;
@@ -400,6 +409,8 @@ export interface DoctorCheck {
 
 /** What `ui/` needs from the outside world. Implemented by zotero/host.ts; ui/ ships a fake for preview and tests. */
 export interface PanelHost {
+  captureTurn(): CanvasTurn;
+  releaseTurn(token: string): void;
   runtime: AgentRuntime;
   skills: SkillHost;
 
@@ -428,8 +439,8 @@ export interface PanelHost {
   hasApiKey(backend: BackendId): Promise<boolean>;
 
   sessions(): Promise<SavedSession[]>;
-  loadEvents(sessionId: string): Promise<ChatEvent[]>;
-  appendEvent(session: SavedSession, ev: ChatEvent): Promise<void>;
+  loadPage(sessionId: string, before?: number): Promise<HistoryPage>;
+  appendEvent(session: SavedSession, payload: ChatEvent | HistoryBatch): Promise<number>;
   deleteSession(sessionId: string): Promise<void>;
   /** A user rename: sets the title and locks it against every automatic source. */
   renameSession(sessionId: string, title: string): Promise<void>;

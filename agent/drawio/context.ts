@@ -60,117 +60,129 @@ function serializeCell(graph: any, cell: any, includeDetails: boolean): CellSumm
   return out;
 }
 
-export function createContextCollector(ui: any) {
-  const listeners = new Set<() => void>();
-  let debounceTimer: number | null = null;
-
-  const notify = () => {
-    if (debounceTimer !== null) window.clearTimeout(debounceTimer);
-    debounceTimer = window.setTimeout(() => {
-      debounceTimer = null;
-      for (const cb of [...listeners]) {
-        try {
-          cb();
-        } catch {
-          // ignore UI listener errors
-        }
-      }
-    }, 40);
+/** Cheap, stable file metadata. Never walk the graph to persist a message. */
+export function getFileInfo(ui: any): CanvasContext["file"] {
+  const f = ui.getCurrentFile?.();
+  const path = f?.fileObject?.path ?? f?.path;
+  const title = f?.getTitle?.() || (typeof document !== "undefined" && document.title?.replace(/\s*-\s*draw\.io$/i, "")) || "Untitled Diagram";
+  return {
+    title: String(title), ...(typeof path === "string" && path ? { path } : {}),
+    modified: Boolean(f?.isModified?.() ?? ui.editor.modified),
   };
+}
 
+export function createContextCollector(ui: any) {
   const graph = ui.editor.graph;
-  const selModel = graph.getSelectionModel();
   const model = graph.getModel();
-  const mxEvent = window.mxEvent;
-
-  if (mxEvent) {
-    selModel.addListener(mxEvent.CHANGE, notify);
-    model.addListener(mxEvent.CHANGE, notify);
-    ui.editor.addListener("pageSelected", notify);
-    ui.addListener?.("fileDescriptorChanged", notify);
-    ui.addListener?.("pageSelected", notify);
+  const selection = graph.getSelectionModel();
+  const listeners = new Set<() => void>();
+  const ids = new WeakMap<object, string>();
+  const identity = (o: object) => {
+    let id = ids.get(o);
+    if (!id) { id = crypto.randomUUID(); ids.set(o, id); }
+    return id;
+  };
+  // Separate unsaved documents and identically numbered pages/cells.
+  const pageKey = (page = ui.currentPage) => identity(ui.getCurrentFile?.() ?? ui) + ":" + identity(page ?? model.root ?? model);
+  let revision = 0;
+  let timer: number | undefined;
+  function notify() {
+    if (timer !== undefined) return;
+    timer = window.setTimeout(() => {
+      timer = undefined;
+      for (const cb of listeners) { try { cb(); } catch { /* isolate listeners */ } }
+    }, 40);
+  }
+  let stats: { key: string; vertices: number; edges: number; sample: CellSummary[] } | undefined;
+  let index: { key: string; rows: { id: string; label: string; kind: string; match: string }[] } | undefined;
+  function invalidate() { stats = index = undefined; revision++; notify(); }
+  const mx = window.mxEvent;
+  if (mx) {
+    selection.addListener(mx.CHANGE, notify);
+    model.addListener(mx.CHANGE, invalidate);
+    ui.editor.addListener("pageSelected", invalidate);
+    ui.addListener?.("fileDescriptorChanged", invalidate);
+    ui.addListener?.("pageSelected", invalidate);
   }
 
-  function getContext(): CanvasContext {
-    const file = ui.getCurrentFile?.();
-    const pages: any[] = Array.isArray(ui.pages) ? ui.pages : [];
-    const currentPage = ui.currentPage;
-    const pageIndex = currentPage ? Math.max(0, pages.indexOf(currentPage)) : 0;
-
-    const allCellsObj = model.cells ?? {};
-    const allCells: any[] = Object.values(allCellsObj).filter((c: any) => {
-      if (!c) return false;
-      const id = String(c.id ?? "");
-      if (id === "0" || id === "1") return false;
-      return model.isVertex(c) || model.isEdge(c);
-    });
-
-    let vertexCount = 0;
-    let edgeCount = 0;
-    for (const c of allCells) {
-      if (model.isEdge(c)) edgeCount++;
-      else vertexCount++;
+  function eachCell(model: any, visit: (cell: any, edge: boolean) => void) {
+    const cells = model.cells ?? {};
+    for (const id in cells) {
+      if (!Object.hasOwn(cells, id) || id === "0" || id === "1") continue;
+      const cell = cells[id];
+      if (cell && (model.isVertex(cell) || model.isEdge(cell))) visit(cell, Boolean(model.isEdge(cell)));
     }
-
-    const selected = (graph.getSelectionCells() ?? []).filter(Boolean);
-    const selectedSummaries = selected.map((c: any) => serializeCell(graph, c, true));
-
-    const summaryCells = allCells
-      .slice(0, MAX_SUMMARY_CELLS)
-      .map((c: any) => serializeCell(graph, c, false));
-
-    const title =
-      (typeof file?.getTitle === "function" ? file.getTitle() : undefined) ||
-      document.title?.replace(/\s*-\s*draw\.io$/i, "") ||
-      "Untitled Diagram";
-
-    const filePath =
-      typeof file?.fileObject?.path === "string"
-        ? file.fileObject.path
-        : typeof file?.path === "string"
-          ? file.path
-          : undefined;
-
+  }
+  function getContext(): CanvasContext {
+    const key = pageKey();
+    const page = ui.currentPage;
+    const pages = ui.pages ?? [];
+    if (stats?.key !== key) {
+      const next = { key, vertices: 0, edges: 0, sample: [] as CellSummary[] };
+      eachCell(model, (cell, edge) => {
+        if (edge) next.edges++; else next.vertices++;
+        if (next.sample.length < MAX_SUMMARY_CELLS) next.sample.push(serializeCell(graph, cell, false));
+      });
+      stats = next;
+    }
+    const selected = (graph.getSelectionCells() ?? []).filter(Boolean).map((c: any) => serializeCell(graph, c, true));
+    const totalCells = stats.vertices + stats.edges;
     return {
-      file: {
-        title: String(title),
-        ...(filePath ? { path: filePath } : {}),
-        modified: Boolean(typeof file?.isModified === "function" ? file.isModified() : ui.editor.modified),
-      },
+      file: getFileInfo(ui),
       page: {
-        id: String(currentPage?.getId?.() ?? "page-0"),
-        name: String(currentPage?.getName?.() ?? "Page-1"),
-        index: pageIndex,
-        totalPages: Math.max(1, pages.length),
-        stats: { vertexCount, edgeCount },
+        id: String(page?.getId?.() ?? "page-0"), name: String(page?.getName?.() ?? "Page-1"),
+        index: Math.max(0, pages.indexOf(page)), totalPages: Math.max(1, pages.length),
+        stats: { vertexCount: stats.vertices, edgeCount: stats.edges },
       },
-      selection: {
-        count: selectedSummaries.length,
-        cells: selectedSummaries,
-      },
-      summary: {
-        truncated: allCells.length > MAX_SUMMARY_CELLS,
-        totalCells: allCells.length,
-        cells: summaryCells,
-      },
+      selection: { count: selected.length, cells: selected },
+      summary: { truncated: totalCells > MAX_SUMMARY_CELLS, totalCells, cells: stats.sample },
     };
   }
 
+  // Only index titles when @ is first used. Selection changes do not invalidate the index.
+  function search(query: string, limit = 12) {
+    const key = pageKey();
+    if (index?.key !== key) {
+      const rows: NonNullable<typeof index>["rows"] = [];
+      eachCell(model, (c, edge) => {
+        const id = String(c.id), label = plainLabel(graph, c);
+        rows.push({ id, label, kind: edge ? "edge" : "vertex", match: (id + "\n" + label).toLowerCase() });
+      });
+      index = { key, rows };
+    }
+    const q = query.trim().toLowerCase();
+    const hits = [];
+    for (const row of index.rows) {
+      if (!q || row.match.includes(q)) hits.push(row);
+      if (hits.length >= limit) break;
+    }
+    return hits;
+  }
   return {
-    getContext,
-    onChange(cb: () => void): () => void {
-      listeners.add(cb);
-      return () => listeners.delete(cb);
+    getContext, pageKey, search, revision: () => revision,
+    findPage: (key: string) => ui.pages?.find((page: object) => pageKey(page) === key),
+    summarize(otherGraph: any, info: CanvasContext): CanvasContext {
+      const cells: CellSummary[] = [];
+      let vertexCount = 0, edgeCount = 0;
+      eachCell(otherGraph.getModel(), (cell, edge) => {
+        if (edge) edgeCount++; else vertexCount++;
+        if (cells.length < MAX_SUMMARY_CELLS) cells.push(serializeCell(otherGraph, cell, false));
+      });
+      const totalCells = vertexCount + edgeCount;
+      return { ...info, page: { ...info.page, stats: { vertexCount, edgeCount } },
+        summary: { cells, totalCells, truncated: totalCells > cells.length } };
     },
-    dispose(): void {
-      if (debounceTimer !== null) window.clearTimeout(debounceTimer);
-      if (mxEvent) {
-        selModel.removeListener(notify);
-        model.removeListener(notify);
-        ui.editor.removeListener(notify);
-        ui.removeListener?.(notify);
+    onChange(cb: () => void) { listeners.add(cb); return () => { listeners.delete(cb); }; },
+    dispose() {
+      window.clearTimeout(timer);
+      if (mx) {
+        selection.removeListener(notify);
+        model.removeListener(invalidate);
+        ui.editor.removeListener(invalidate);
+        ui.removeListener?.(invalidate);
       }
       listeners.clear();
     },
   };
 }
+export type ContextCollector = ReturnType<typeof createContextCollector>;

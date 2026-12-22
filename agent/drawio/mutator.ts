@@ -10,29 +10,23 @@ import type {
   MutationResult,
 } from "./types.ts";
 
-export function createCanvasMutator(ui: any) {
-  const graph = ui.editor.graph;
+export function createCanvasMutator(ui: any, graph = ui.editor.graph) {
   const model = graph.getModel();
   const undoManager = ui.editor.undoManager;
 
-  // Track the exact Undo stack index of our last mutation so the card Undo button never undoes later manual edits.
-  let lastMutationUndoIndex: number | null = null;
-  let lastAffectedIds: string[] = [];
-
-  function recordUndoMarker(affectedIds: string[]): boolean {
-    lastAffectedIds = affectedIds;
-    const idx = typeof undoManager?.indexOfNextAdd === "number" ? undoManager.indexOfNextAdd : null;
-    lastMutationUndoIndex = idx;
+  let lastEdit: any;
+  let locate: (() => boolean) | undefined;
+  function recordUndoMarker(ids: string[], reveal?: () => boolean): boolean {
+    const cells = ids.map(id => model.getCell(id)).filter(Boolean);
+    locate = reveal ?? (() => !!cells.length && cells.every(c => model.getCell(c.id) === c) && selectAndFocus(ids).ok);
+    lastEdit = undoManager?.history?.[undoManager.indexOfNextAdd - 1];
     return canUndoLast();
   }
 
   function canUndoLast(): boolean {
-    if (lastMutationUndoIndex === null || !undoManager) return false;
-    return (
-      typeof undoManager.canUndo === "function" &&
-      undoManager.canUndo() &&
-      undoManager.indexOfNextAdd === lastMutationUndoIndex
-    );
+    // Undo + a manual edit can have the same stack depth but a different identity.
+    return !!lastEdit && undoManager?.canUndo?.() === true &&
+      undoManager.history[undoManager.indexOfNextAdd - 1] === lastEdit;
   }
 
   function undoLast(): { ok: boolean; reason?: string } {
@@ -40,7 +34,7 @@ export function createCanvasMutator(ui: any) {
       return { ok: false, reason: "已有后续手动编辑或无可撤销记录，请使用原生 ⌘Z" };
     }
     undoManager.undo();
-    lastMutationUndoIndex = null;
+    lastEdit = locate = undefined;
     return { ok: true };
   }
 
@@ -119,12 +113,8 @@ export function createCanvasMutator(ui: any) {
     }
 
     const ids = inserted.map((c: any) => String(c.id ?? "")).filter(Boolean);
-    if (inserted.length > 0) {
-      graph.setSelectionCells(inserted);
-      graph.scrollCellToVisible(inserted[0], true);
-    }
-
-    const canUndo = recordUndoMarker(ids);
+    if (!inserted.length) throw new Error("没有有效图形，已取消插入");
+    const canUndo = false;
     return {
       ok: true,
       summary: opts.replaceCurrentPage
@@ -182,8 +172,7 @@ export function createCanvasMutator(ui: any) {
     }
 
     const ids = touched.map((c) => String(c.id));
-    graph.setSelectionCells(touched);
-    const canUndo = recordUndoMarker(ids);
+    const canUndo = false;
     return {
       ok: true,
       summary: `已更新 ${ids.length} 个图元`,
@@ -201,39 +190,28 @@ export function createCanvasMutator(ui: any) {
     });
   }
 
-  function insertMermaid(input: InsertMermaidInput): Promise<MutationResult> {
+  function parseMermaid(input: InsertMermaidInput): Promise<string> {
     return new Promise((resolve, reject) => {
       if (typeof ui.parseMermaidDiagram !== "function") {
-        reject(new Error("ui.parseMermaidDiagram is not available in this draw.io build"));
+        reject(new Error("此 draw.io 版本无法解析 Mermaid"));
         return;
       }
-      ui.parseMermaidDiagram(
-        input.code,
-        null,
-        (xml: string) => {
-          try {
-            const res = commitModelXml(xml, {
-              position: input.position,
-              replaceCurrentPage: input.replaceCurrentPage,
-            });
-            resolve(res);
-          } catch (err) {
-            reject(err);
-          }
-        },
-        (err: unknown) => {
-          reject(err instanceof Error ? err : new Error(String(err || "Mermaid parse failed")));
-        }
-      );
+      ui.parseMermaidDiagram(input.code, null, resolve, (err: unknown) => {
+        reject(err instanceof Error ? err : new Error(String(err || "Mermaid 解析失败")));
+      });
     });
   }
 
-  function deleteCells(cellIds: string[], includeEdges = true): MutationResult {
+  function deleteCells(cellIds: string[], includeEdges = true, offscreen = false): MutationResult {
     const cells = cellIds.map((id) => model.getCell(String(id))).filter(Boolean);
     if (cells.length === 0) {
       return { ok: false, summary: "未找到可删除的图元", affectedIds: [], canUndo: canUndoLast() };
     }
 
+    // Native removeCells treats incident edges without a rendered state as
+    // deletions, even when includeEdges is false. Initialize offscreen edge
+    // states so it can detach the requested terminals and keep each edge.
+    if (offscreen && !includeEdges) graph.view.validate();
     const ids = cells.map((c) => String(c.id));
     model.beginUpdate();
     try {
@@ -242,7 +220,7 @@ export function createCanvasMutator(ui: any) {
       model.endUpdate();
     }
 
-    const canUndo = recordUndoMarker(ids);
+    const canUndo = false;
     return {
       ok: true,
       summary: `已删除 ${ids.length} 个图元`,
@@ -252,7 +230,8 @@ export function createCanvasMutator(ui: any) {
   }
 
   function selectAndFocus(cellIds?: string[]): { ok: boolean; count: number } {
-    const ids = cellIds && cellIds.length > 0 ? cellIds : lastAffectedIds;
+    if (!cellIds) return { ok: !!locate?.(), count: 0 };
+    const ids = cellIds;
     const cells = ids.map((id) => model.getCell(String(id))).filter(Boolean);
     if (cells.length === 0) return { ok: false, count: 0 };
     graph.setSelectionCells(cells);
@@ -263,7 +242,10 @@ export function createCanvasMutator(ui: any) {
   return {
     updateCells,
     insertXml,
-    insertMermaid,
+    parseMermaid,
+    commitModelXml,
+    resolveInsertOffset,
+    recordUndoMarker,
     deleteCells,
     selectAndFocus,
     canUndoLast,

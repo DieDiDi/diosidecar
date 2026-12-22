@@ -22,8 +22,13 @@ import { ownProviders } from "./settings-model.ts";
 import { BACKEND_LABEL, BACKENDS, emptyState, historyView, setupCard, statusView } from "./views.ts";
 import { welcomeView } from "./welcome.ts";
 import { enabledSkills, invocationText, parseInvocation, pinned, skillPath } from "./skills-model.ts";
-import { resolveLanguage, setLanguage, t } from "../i18n.ts";
+import { language, resolveLanguage, setLanguage, t } from "../i18n.ts";
 
+const words = (zh: string, en: string) => language().startsWith("zh") ? zh : en;
+interface ChatTab {
+  chat: Chat; chips: ChipState; draft: string; number: number; unread: boolean;
+  scroll?: ReturnType<Feed["bookmark"]>;
+}
 type View = "chat" | "history" | "settings" | "status" | "welcome";
 
 
@@ -36,6 +41,13 @@ class Panel {
   readonly handle: ReturnType<MountPanel>;
   private root: ShadowRoot;
   private host: PanelHost;
+  private tabs: ChatTab[] = [];
+  private serial = 0;
+  private tabsEl!: HTMLElement;
+  private earlierEl!: HTMLElement;
+  private pendingEl!: HTMLElement;
+  private tabKey = "";
+  private pendingKey = "";
   private chat: Chat;
   private health: Health;
   private chips: ChipState;
@@ -67,18 +79,17 @@ class Panel {
   constructor(root: ShadowRoot, host: PanelHost) {
     this.root = root;
     this.host = host;
-    this.chips = new ChipState(host);
     this.seenImage = host.getSettings().appearance.image;
     this.health = new Health(host, () => this.onHealth());
-    this.chat = new Chat({
-      host,
-      onChange: () => this.scheduleRender(),
-      blockReason: () => this.health.blockReason(),
-      turnEnded: (stop) => this.feed.announce(stop === "end_turn" ? t("chat.answerFinished") : t("chat.turnEnded")),
-      setupFailed: () => void this.health.refresh(),
-      sessionChanged: () => this.syncPickers(),
-      shownChanged: () => this.refreshChips(),
-      expand: (text, cwd) => this.expand(text, cwd),
+    const first = this.createTab();
+    this.chat = first.chat;
+    this.chips = first.chips;
+    const flush = () => { for (const tab of this.tabs) void tab.chat.flush(); };
+    env.win.addEventListener("pagehide", flush);
+    env.doc.addEventListener("visibilitychange", flush);
+    this.disposers.push(() => {
+      env.win.removeEventListener("pagehide", flush);
+      env.doc.removeEventListener("visibilitychange", flush);
     });
     this.applyLanguage();
     this.build();
@@ -95,7 +106,11 @@ class Panel {
 
     this.handle = {
       dispose: () => this.dispose(),
-      focusComposer: () => { this.show("chat"); this.composer.focus(); },
+      focusComposer: () => {
+        const current = this.tabs.find(x => x.chat === this.chat);
+        if (current) current.unread = false;
+        this.show("chat"); this.render(); this.composer.focus();
+      },
       runPrompt: (slot) => this.runPinned(slot),
     };
   }
@@ -125,17 +140,31 @@ class Panel {
       open: (t) => void this.open(t),
       onSend: (t) => this.send(t),
       onStop: () => void this.chat.stop(),
-      onAddChip: (c) => { this.chips.add(c); this.refreshChips(); },
+      targetForChip: () => {
+        const chips = this.chips;
+        return chip => {
+          chips.add(chip);
+          if (chips === this.chips) this.refreshChips();
+        };
+      },
       onDrop: async (data) => {
         // Only the host reads a drop: Zotero's drag formats are not the UI's business.
+        const chips = this.chips;
+        const files = imageFiles(data);
         const dropped = await host.dropChips(data).catch(() => []);
-        for (const c of dropped) this.chips.add(c, true);
-        const pics = await imageChips(imageFiles(data)); // pictures are for the next message only, like a paste
-        for (const c of pics) this.chips.add(c);
-        if (dropped.length || pics.length) this.refreshChips();
+        for (const c of dropped) chips.add(c, true);
+        const pics = await imageChips(files);
+        for (const c of pics) chips.add(c);
+        if ((dropped.length || pics.length) && chips === this.chips) this.refreshChips();
         return dropped.length + pics.length;
       },
-      onPasteImages: (files) => void imageChips(files).then((pics) => { for (const c of pics) this.chips.add(c); if (pics.length) this.refreshChips(); }),
+      onPasteImages: (files) => {
+        const chips = this.chips;
+        void imageChips(files).then(pics => {
+          for (const c of pics) chips.add(c);
+          if (pics.length && chips === this.chips) this.refreshChips();
+        });
+      },
       onRemoveChip: (c) => { this.chips.remove(c); this.refreshChips(); },
       onTogglePin: (c) => { this.chips.togglePin(c); this.refreshChips(); },
       onPick: (kind, id) => void this.pick(kind, id),
@@ -161,7 +190,13 @@ class Panel {
       btn(t("common.newChat"), "plus", () => void this.newChat()), this.historyBtn,
       h("span.hd__fill", null, this.titleBtn), this.statusBtn,
       btn(t("settings.title"), "gear", () => this.show(this.view === "settings" ? "chat" : "settings")));
-    this.chatEl = h("div.chat", null, this.feed.el, h("div.dock", null, this.setupSlot, this.composer.el));
+    this.tabKey = this.pendingKey = "";
+    this.tabsEl = h("div.dtabs", { role: "tablist", "aria-label": words("对话", "Conversations"), hidden: true });
+    this.earlierEl = h("button.lnk.earlier", { type: "button", onclick: () => void this.earlier(), hidden: true },
+      words("加载更早的消息", "Load earlier messages"));
+    this.pendingEl = h("div.dnotes", { hidden: true });
+    this.chatEl = h("div.chat", null, this.tabsEl, this.earlierEl, this.feed.el,
+      h("div.dock", null, this.setupSlot, this.pendingEl, this.composer.el));
     this.viewEl = h("div.viewhost", { hidden: true });
     this.app = h("div.zmc", { dataset: { theme: host.theme(), view: "chat" }, onkeydown: (e: KeyboardEvent) => this.onKey(e) }, hd, h("div.body", null, this.chatEl, this.viewEl));
     this.look = new Look(this.app, host);
@@ -175,8 +210,10 @@ class Panel {
   /** The interface language changed: everything is drawn again in it. The chat, its session, the chips and the draft stay. */
   private relabel(): void {
     const draft = this.composer.ta.value;
+    const scroll = this.feed.bookmark();
     const view = this.view;
     this.composer.dispose();
+    this.feed.dispose();
     clear(this.root);
     this.emptyShown = null;
     this.build();
@@ -185,6 +222,7 @@ class Panel {
     this.applyBehavior();
     this.render();
     this.show(view, view === "settings" ? "#look" : undefined);
+    if (view === "chat") this.feed.restore(scroll);
   }
 
   // ───────────────────────────── screens ─────────────────────────────
@@ -193,6 +231,11 @@ class Panel {
   private show(v: View, at?: string): void {
     // Until the welcome is finished or skipped it stands in for the chat.
     if (v === "chat" && !this.host.getSettings().welcomed) v = "welcome";
+    if (this.view === "chat" && v !== "chat") {
+      const open = this.tabs.find(x => x.chat === this.chat);
+      if (open) open.scroll = this.feed.bookmark();
+    }
+    const returning = this.view !== "chat" && v === "chat";
     this.view = v;
     this.app.dataset.view = v;
     this.chatEl.hidden = v !== "chat";
@@ -201,14 +244,21 @@ class Panel {
     this.statusBtn.setAttribute("aria-pressed", String(v === "status"));
     this.activeView = null;
     clear(this.viewEl);
-    if (v === "chat") { this.composer.focus(); return; }
+    if (v === "chat") {
+      const current = this.tabs.find(x => x.chat === this.chat);
+      if (current) current.unread = false;
+      this.composer.focus();
+      if (returning) { this.render(); this.feed.restore(current?.scroll); }
+      return;
+    }
     const back = () => this.show("chat");
     const host = this.host;
     const screen =
-      v === "history" ? historyView(host, { current: () => this.chat.saved?.id ?? null, back, resume: (s) => void this.openSaved(s), deleted: (id) => { if (this.chat.saved?.id === id) void this.newChat(); }, renamed: (s) => this.chat.adoptRename(s.id, s.title) })
+      v === "history" ? historyView(this.checkedHistoryHost(), { current: () => this.chat.saved?.id ?? null, back,
+        resume: s => void this.openSaved(s), deleted: () => {}, renamed: s => this.tabs.forEach(x => x.chat.adoptRename(s.id, s.title)) })
       : v === "welcome" ? welcomeView(host, this.health, { done: () => void this.finishWelcome(), recheck: () => void this.health.refresh(), changed: () => this.onSettings(), openSettings: () => this.show("settings") })
       : v === "status" ? statusView(host, { back, initial: this.health.checks, openSettings: () => this.show("settings"), changed: (c) => this.health.set(c) })
-      : settingsView(host, { back, statuses: () => this.health.statuses, refreshStatuses: () => void this.health.refreshStatuses().then(() => this.activeView?.render?.()), changed: () => this.onSettings(), look: this.look,
+      : settingsView(this.checkedHistoryHost(), { back, statuses: () => this.health.statuses, refreshStatuses: () => void this.health.refreshStatuses().then(() => this.activeView?.render?.()), changed: () => this.onSettings(), look: this.look,
         createSkill: () => void this.newChat().then(() => { this.composer.setText("/create-skill "); this.composer.focus(); }) });
     this.activeView = screen;
     this.viewEl.append(screen.el);
@@ -272,22 +322,173 @@ class Panel {
     try { await this.host.open(target); } catch (e) { this.warn(t("chat.openFailed", { error: errMessage(e) })); }
   }
 
-  private async newChat(): Promise<void> {
-    await this.chat.reset();
-    this.chips.clearAll();
-    this.composer.clearDraft();
-    this.feed.clear();
+  private createTab() {
+    let tab: ChatTab;
+    const chat: Chat = new Chat({
+      host: this.host,
+      onChange: () => this.scheduleRender(),
+      blockReason: () => chat.session || chat.saved ? null : this.health.blockReason(),
+      turnEnded: stop => {
+        if (this.chat !== chat || this.view !== "chat" || !this.app.getClientRects().length) tab.unread = true;
+        else this.feed.announce(stop === "end_turn" ? t("chat.answerFinished") : t("chat.turnEnded"));
+      },
+      setupFailed: () => void this.health.refresh(),
+      sessionChanged: () => { if (this.chat === chat) this.syncPickers(); },
+      shownChanged: () => { if (this.chat === chat) this.refreshChips(); },
+      expand: (text, cwd) => this.expand(text, cwd),
+    });
+    tab = { chat, chips: new ChipState(this.host), draft: "", unread: false, number: ++this.serial };
+    this.tabs.push(tab);
+    return tab;
+  }
+
+  private selectTab(tab: ChatTab) {
+    const old = this.tabs.find(x => x.chat === this.chat);
+    if (old?.chat !== tab.chat) {
+      if (old) {
+        old.draft = this.composer.ta.value;
+        if (this.view === "chat" && this.app.getClientRects().length) old.scroll = this.feed.bookmark();
+      }
+      this.titleInput?.blur();
+      this.chat = tab.chat;
+      this.chips = tab.chips;
+      this.feed.clear();
+      this.emptyShown = null;
+      this.composer.switchDraft(tab.draft);
+      this.refreshChips();
+      this.syncPickers();
+      this.composer.setBlocked(this.chat.saved ? null : this.health.blockReason());
+    }
+    tab.unread = false;
     this.show("chat");
-    this.refreshChips();
+    this.render();
+    if (old !== tab) this.feed.restore(tab.scroll);
+    this.tabsEl.querySelector('[aria-selected="true"]')?.scrollIntoView({ inline: "nearest", block: "nearest" });
+  }
+
+  private async newChat() { this.selectTab(this.createTab()); }
+
+  private async closeTab(tab: ChatTab, deleted = false) {
+    if (!deleted) {
+      if (tab.chat.busy || tab.chat.loading || tab.chat.queued.length) return;
+      await tab.chat.flush();
+      if (tab.chat.history.error || tab.chat.busy || tab.chat.history.dirty) { this.selectTab(tab); return; }
+    }
+    const index = this.tabs.indexOf(tab);
+    if (index < 0) return;
+    this.tabs.splice(index, 1);
+    if (this.chat === tab.chat) this.selectTab(this.tabs[Math.min(this.tabs.length - 1, index)] ?? this.createTab());
+    void tab.chat.dispose();
     this.render();
   }
 
-  private async openSaved(s: Parameters<Chat["load"]>[0]): Promise<void> {
-    this.feed.clear();
-    await this.chat.load(s);
-    this.show("chat");
+  private async openSaved(s: Parameters<Chat["load"]>[0]) {
+    const open = this.tabs.find(tab => tab.chat.saved?.id === s.id);
+    if (open) { this.selectTab(open); return; }
+    const tab = this.createTab();
+    const ready = tab.chat.load(s);
+    this.selectTab(tab);
+    await ready;
+    if (tab.chat === this.chat) { this.syncPickers(); this.render(); this.feed.toBottom(false); }
+  }
+
+  private async earlier() {
+    const chat = this.chat;
+    const position = this.feed.bookmark(true);
+    await chat.older();
+    if (chat !== this.chat) return;
     this.render();
-    this.feed.toBottom(false);
+    this.feed.restore({ ...position, follow: false });
+  }
+
+  private checkedHistoryHost(): PanelHost {
+    const host = this.host;
+    const check = (tab: ChatTab) => {
+      if (tab.chat.busy || tab.chat.loading || tab.chat.queued.length || tab.chat.history.dirty) {
+        throw new Error(words("对话仍在运行或等待保存", "A conversation is running or awaiting save"));
+      }
+    };
+    return {
+      ...host,
+      deleteSession: async id => {
+        const tab = this.tabs.find(x => x.chat.saved?.id === id);
+        if (tab) check(tab);
+        await host.deleteSession(id);
+        if (tab) await this.closeTab(tab, true);
+      },
+      clearHistory: async () => {
+        const tabs = this.tabs.filter(tab => tab.chat.saved);
+        tabs.forEach(check);
+        await host.clearHistory();
+        for (const tab of tabs) await this.closeTab(tab, true);
+      },
+    };
+  }
+
+  private paintTabs() {
+    const parts = this.tabs.map(tab => {
+      const c = tab.chat;
+      const status = c.history.error ? "failed" : c.needsApproval ? "approval" : c.busy ? "running" : tab.unread ? "unread" : "idle";
+      const label = c.saved?.title || t("common.newChat") + " " + tab.number;
+      return { tab, status, label, selected: c === this.chat, close: !c.busy && !c.loading && !c.queued.length && !c.history.error };
+    });
+    const signature = JSON.stringify(parts.map(p => [p.tab.number, p.label, p.selected, p.status, p.close]));
+    if (this.tabKey === signature) return;
+    this.tabKey = signature;
+    this.tabsEl.hidden = parts.length <= 1;
+    const statusText: Record<string, string> = {
+      failed: words("历史未保存", "History unsaved"), approval: words("待审批", "Approval needed"),
+      running: words("回复中", "Responding"), unread: words("新回复", "New reply"), idle: "",
+    };
+    const scroll = this.tabsEl.scrollLeft;
+    setKids(this.tabsEl, parts.map(({ tab, status, label, selected, close }) => {
+      const title = [label, statusText[status]].filter(Boolean).join(" · ");
+      return h("div.dtab", { dataset: { state: status, selected: String(selected) } },
+        h("button.dtab__select", { type: "button", role: "tab", "aria-selected": String(selected), title, "aria-label": title,
+          onclick: () => this.selectTab(tab) }, h("span.dtab__dot"), h("span.dtab__name", null, label)),
+        close ? h("button.dtab__close", { type: "button", title: words("关闭对话标签", "Close tab"),
+          "aria-label": words("关闭", "Close ") + label, onclick: () => void this.closeTab(tab) }, icon("close")) : null);
+    }));
+    this.tabsEl.scrollLeft = scroll;
+  }
+
+  private async copyUnsaved(chat: Chat) {
+    const text = chat.tr.messages.flatMap(message => {
+      if (message.role === "user") return [words("用户", "User") + "\n" + message.text];
+      if (message.role === "assistant") return [words("助手", "Assistant") + "\n" + answerText(message)];
+      return [message.message];
+    }).join("\n\n");
+    if (await copyText(text)) this.feed.announce(words("当前对话已复制", "Conversation copied"));
+  }
+
+  private paintPending() {
+    const chat = this.chat;
+    this.earlierEl.hidden = !chat.olderCursor;
+    const key = JSON.stringify([chat.history.error, chat.active?.target.token, chat.lastSupplement, chat.injecting?.target.token,
+      chat.queued.map(item => item.target.token), chat.loading, chat.needsApproval]);
+    if (this.pendingKey === key) return;
+    this.pendingKey = key;
+    const rows: HTMLElement[] = [];
+    if (chat.history.error) {
+      rows.push(h("div.dnote.dnote--error", { role: "alert" },
+        h("span", { title: chat.history.error }, words("历史未保存 · ", "Unsaved history · ") + chat.history.error),
+        h("button.lnk", { type: "button", onclick: () => void chat.history.retry() }, words("重试保存", "Retry save")),
+        h("button.lnk", { type: "button", onclick: () => void this.copyUnsaved(chat) }, words("复制对话", "Copy chat"))));
+    }
+    if (chat.active) {
+      const label = chat.needsApproval ? words("待审批", "Approval needed") :
+        chat.lastSupplement ? words("已补充到本轮", "Added to turn") : words("处理中", "Working on");
+      rows.push(h("div.dnote", { role: "status" }, h("i.dtab__dot"), h("span", { title: chat.active.target.label }, label + " · " + chat.active.target.label)));
+    }
+    if (chat.loading) rows.push(h("div.dnote", null, words("正在读取历史…", "Loading…")));
+    chat.queued.forEach((item, i) => {
+      const label = chat.injecting === item ? words("发送中", "Sending") : words("待发送", "Queued");
+      rows.push(h("div.dnote", null, h("span", { title: item.target.label + "\n" + item.text }, label + " · " + item.target.label + " · " + item.text),
+        chat.injecting === item ? null : h("button.dtab__close", { type: "button", title: words("取消这条追问", "Remove follow-up"),
+          "aria-label": words("取消这条追问", "Remove follow-up"), onclick: () => chat.unqueue(i) }, icon("close"))));
+    });
+    this.pendingEl.hidden = !rows.length;
+    setKids(this.pendingEl, rows);
   }
 
   // ───────────────────────────── health and settings ─────────────────────────────
@@ -304,7 +505,7 @@ class Panel {
     const tip = { ok: t("status.allSet"), checking: t("common.checking"), unknown: t("header.statusUnknown"), warn: "", bad: "" }[this.health.state] || bad.map((c) => c.label).join(", ");
     this.statusBtn.title = t("header.statusTip", { status: tip });
     this.statusBtn.setAttribute("aria-label", t("header.statusLabel", { account: label, status: tip }));
-    this.composer.setBlocked(this.health.blockReason());
+    this.composer.setBlocked(this.chat.session || this.chat.saved ? null : this.health.blockReason());
     this.syncPickers(); // the agents' status dots
     this.paintEmpty();
     if (this.view === "welcome") {
@@ -346,8 +547,8 @@ class Panel {
   /** What the composer's pickers show: the live session's values, else the saved choice over the backend's catalog. */
   private choices(): Choices {
     const s = this.host.getSettings();
-    const b = s.backend;
     const sess = this.chat.session;
+    const b = sess?.backend ?? this.chat.saved?.backend ?? s.backend;
     const cat = this.catalogs.get(b);
     const saved = (k: "model" | "mode" | "effort") => s[k][b] || cat?.[k];
     // The agent's own default: what this session started on by itself, else what a probe session started on.
@@ -384,7 +585,7 @@ class Panel {
 
   /** The composer's agent switch: new chats use `id`, and a chat with messages is replaced by a new one. */
   private async switchAgent(id: BackendId): Promise<void> {
-    if (id === this.host.getSettings().backend) return;
+    if (id === (this.chat.session?.backend ?? this.chat.saved?.backend ?? this.host.getSettings().backend)) return;
     await this.host.setSettings({ backend: id });
     if (this.chat.tr.messages.length) await this.newChat();
     this.onSettings();
@@ -405,8 +606,8 @@ class Panel {
 
   // ───────────────────────────── the chat ─────────────────────────────
 
-  /** Chips already shown in a sent message are left out: they still reach the agent, as a one-line reminder. */
-  private refreshChips(): void { if (this.chat) this.composer.setChips(this.chips.current().filter((c) => !this.chat.isShown(c))); }
+  /** The next message’s canvas stays visible even while a different page is being edited. */
+  private refreshChips(): void { if (this.chat) this.composer.setChips(this.chips.current()); }
 
   private paintEmpty(): void {
     const s = this.host.getSettings();
@@ -424,13 +625,12 @@ class Panel {
   }
 
   private send(text: string, fromDraft = true): void {
-    if (this.health.blockReason()) { this.show("status"); return; }
-    if (this.chat.busy) return;
+    if (!this.chat.session && !this.chat.saved && this.health.blockReason()) { this.show("status"); return; }
     const used = this.chips.current();
+    if (!this.chat.send(text, used)) return;
     if (fromDraft) this.composer.clearDraft();
     this.chips.clearAdded();
     this.refreshChips();
-    void this.chat.send(text, used);
     this.render();
     // Off: a reader asking from higher up keeps their place — and the follow state machine (follow.ts) keeps
     // holding it while the answer streams, since they already let go by scrolling up.
@@ -485,6 +685,8 @@ class Panel {
 
   private render(): void {
     const c = this.chat;
+    this.paintTabs();
+    this.paintPending();
     const empty = c.tr.messages.length === 0;
     if (this.emptyShown !== empty) { this.emptyShown = empty; this.paintEmpty(); }
     if (!this.titleInput) { // an open rename edit is not clobbered by a repaint
@@ -499,11 +701,11 @@ class Panel {
   }
 
   private dispose(): void {
-    this.chat.flush();
+    this.feed.dispose();
     for (const d of this.disposers.splice(0)) { try { d(); } catch { /* ignore */ } }
     this.composer.dispose();
     this.pendingRender = false;
-    void this.chat.closeSession();
+    for (const tab of this.tabs.splice(0)) void tab.chat.dispose();
     clear(this.root);
   }
 }

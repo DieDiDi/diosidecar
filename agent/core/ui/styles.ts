@@ -395,4 +395,37 @@ const BASE = `
 .zmc .set__saved span:empty { display: none; }
 `;
 
-export const STYLES = BASE + CHAT_STYLES + THINK_STYLES + WELCOME_STYLES + CONTEXT_STYLES + SKILL_STYLES + LOOK_STYLES;
+const TABS = `
+.zmc :is(.chat,.body,.feedwrap,.feed__inner,.md,.dock,.dnotes,.viewhost) { min-width: 0; }
+.zmc .feed__inner, .zmc .dock { max-width: none; width: 100%; }
+.zmc .feed { overflow-x: hidden; overflow-anchor: none; }
+.zmc .md :is(pre,.md-table) { max-width: 100%; overflow-x: auto; }
+.zmc .md { overflow-wrap: anywhere; }
+.zmc .dtabs { flex: none; display: flex; min-height: 32px; align-items: stretch; overflow-x: auto;
+  overscroll-behavior-x: contain; scrollbar-width: thin; border-bottom: 1px solid var(--rule); }
+.zmc .dtab { min-width: 110px; max-width: 240px; flex: 1 0 122px; display: flex; gap: 3px; align-items: center;
+  padding: 0 6px 0 10px; background: var(--paper-sunk); border-right: 1px solid var(--rule); color: var(--ink-muted); }
+.zmc .dtab[data-selected="true"] { color: var(--ink); box-shadow: inset 0 -2px #3184ee; background: var(--paper-raised); }
+.zmc .dtab__select { flex: 1; min-width: 0; align-self: stretch; display: flex; align-items: center; gap: 6px;
+  font-size: var(--fs-2); padding: 0; color: inherit; border: none; background: none; }
+.zmc .dtab__name,.zmc .dnote span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: start; }
+.zmc .dtab__dot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: #3184ee; }
+.zmc .dtab[data-state="idle"] .dtab__dot { display: none; }
+.zmc .dtab[data-state="unread"] .dtab__dot { background: var(--ok); }
+.zmc .dtab[data-state="approval"] .dtab__dot { background: var(--warn); box-shadow: 0 0 0 3px color-mix(in srgb, var(--warn) 18%, transparent); }
+.zmc .dtab[data-state="failed"] .dtab__dot { background: var(--danger); }
+.zmc .dtab__close { display: grid; place-items: center; flex: none; width: 19px; height: 19px; border: none;
+  background: none; border-radius: 5px; color: var(--ink-muted); padding: 0; }
+.zmc .dtab__close svg { width: 12px; height: 12px; }
+.zmc .dtab__close:hover, .zmc .dtab:hover { background-color: var(--tint-hover); }
+.zmc .earlier { align-self: center; margin-top: 8px; flex: none; font-size: var(--fs-2); }
+.zmc .dnotes { max-height: min(18vh, 122px); overflow: auto; margin-bottom: 6px; }
+.zmc .dnote { display: flex; align-items: center; gap: 7px; min-height: 23px; font-size: var(--fs-2); color: var(--ink-muted); padding: 1px 4px; }
+.zmc .dnote span { flex: 1; }
+.zmc .dnote--error { color: var(--danger); }
+.zmc .dnote .lnk { flex: none; font-size: inherit; }
+.zmc .chips { max-height: min(16vh, 132px); overflow: auto; }
+.zmc .chip__t { min-width: 0; max-width: 38ch; }
+`;
+
+export const STYLES = BASE + CHAT_STYLES + THINK_STYLES + WELCOME_STYLES + CONTEXT_STYLES + SKILL_STYLES + LOOK_STYLES + TABS;

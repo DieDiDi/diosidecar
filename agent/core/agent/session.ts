@@ -14,6 +14,7 @@
 import type { AgentSession, BackendId, ChatEvent, ModeOption, ModelOption, PermissionOption, PromptInput, StartOpts, ToolKind, ToolStatus, Usage } from "../types.ts";
 import type { AcpClient, InitializeResult } from "./acp.ts";
 import type { BackendSpec } from "./backends.ts";
+import { historyEvent } from "./tool-history.ts";
 import { withBrief } from "./brief.ts";
 import { JsonRpcError, MethodNotFound } from "./jsonrpc.ts";
 import { t } from "../i18n.ts";
@@ -257,6 +258,7 @@ export class AcpAgentSession implements AgentSession {
   readonly sessionId: string;
   readonly backend: BackendId;
   readonly supportsImages: boolean;
+  readonly supportsSteering: boolean;
   #client: AcpClient;
   #spec: BackendSpec;
   /** The brief to put ahead of the first prompt (bridges with no system-prompt hook), until it is sent. */
@@ -285,6 +287,7 @@ export class AcpAgentSession implements AgentSession {
     this.#client = client;
     this.#spec = spec;
     this.backend = spec.id;
+    this.supportsSteering = init._meta?.steering?.supported === true;
     this.sessionId = sessionId;
     this.supportsImages = init.agentCapabilities?.promptCapabilities?.image === true;
     this.#catalog = catalog;
@@ -492,6 +495,18 @@ export class AcpAgentSession implements AgentSession {
     }
   }
 
+  async steer(input: PromptInput): Promise<boolean> {
+    if (!this.supportsSteering || this.#closed || this.#cancelled || !this.#turn || this.#turn.silent) return false;
+    const prompt: Obj[] = [{ type: "text", text: input.text }];
+    for (const img of input.images ?? []) prompt.push({ type: "image", data: img.data, mimeType: img.mime });
+    const result = asObj(await this.#client.request("_session/steering", {
+      sessionId: this.sessionId, prompt, _meta: { steering: { idleBehavior: "promptRequired" } },
+    }));
+    if (result?.outcome === "injected") return true;
+    if (result?.outcome === "promptRequired" || result?.outcome === "failed") return false;
+    throw new Error("Agent 未确认补充指令的接收状态。");
+  }
+
   async prompt(input: PromptInput): Promise<void> {
     if (this.#closed) throw new Error("session is closed");
     if (this.#turn) throw new Error("a turn is already running");
@@ -643,6 +658,7 @@ export class AcpAgentSession implements AgentSession {
       options,
     };
     return new Promise<string | null>((resolve) => {
+      Object.assign(event, historyEvent(event));
       this.#pending.set(event.id, {
         event,
         resolve: (res) => {
@@ -693,6 +709,7 @@ export class AcpAgentSession implements AgentSession {
       ...(name ? { name } : {}),
     };
     return new Promise<Obj>((resolve) => {
+      Object.assign(event, historyEvent(event));
       this.#pending.set(event.id, { event, resolve });
       this.#emit(event);
     });
@@ -784,17 +801,17 @@ export class AcpAgentSession implements AgentSession {
     const prev = turn.tools.get(id);
     const name = toolNameOf(update) ?? prev?.name;
     const status = toolStatusOf(update["status"]) ?? prev?.status ?? (kind === "tool_call" ? "pending" : "running");
+    const output = outputOf(update);
     const next: ToolState = {
       title: str(update["title"]) ?? prev?.title ?? name ?? "Tool",
       kind: toolKindOf(update["kind"]) ?? prev?.kind ?? "other",
       status,
       ...(isEmptyInput(update["rawInput"]) ? (prev?.input !== undefined ? { input: prev.input } : {}) : { input: update["rawInput"] }),
-      ...(outputOf(update) !== undefined ? { output: outputOf(update)! } : prev?.output !== undefined ? { output: prev.output } : {}),
+      ...(output !== undefined ? { output } : prev?.output !== undefined ? { output: prev.output } : {}),
       ...(name ? { name } : {}),
     };
-    turn.tools.set(id, next);
-    // Always the merged state: an upsert by id must never lose the title or input a later update omits.
-    const ev: ToolEvent = { t: "tool", turn: turn.id, id, ...next };
+    const ev = historyEvent({ t: "tool", turn: turn.id, id, ...next }) as ToolEvent;
+    turn.tools.set(id, ev);
     this.#emit(ev);
   }
 }

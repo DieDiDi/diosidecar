@@ -18,8 +18,9 @@ export class Persister {
       const b = this.buf;
       if (b && b.turn === ev.turn && b.t === ev.t) b.delta += ev.delta;
       else { this.flush(); this.buf = { turn: ev.turn, t: ev.t, delta: ev.delta }; }
-      env.win.clearTimeout(this.timer);
-      this.timer = env.win.setTimeout(() => this.flush(), 600);
+      // Bound unsaved time even on a continuous stream.
+      if (this.buf!.delta.length >= 32_000) this.flush();
+      else this.timer ??= env.win.setTimeout(() => this.flush(), 600);
       return;
     }
     this.flush();
@@ -30,6 +31,7 @@ export class Persister {
     const b = this.buf;
     this.buf = null;
     env.win.clearTimeout(this.timer);
+    this.timer = undefined;
     if (b) this.write(b.t === "text" ? { t: "text", turn: b.turn, delta: b.delta } : { t: "thought", turn: b.turn, delta: b.delta });
   }
 }
